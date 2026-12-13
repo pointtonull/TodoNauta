@@ -1,0 +1,50 @@
+{
+  "description": "tn todo hook (run as todonauta): the list head for Claude, the session named after its task, [b] on close; tn review-gate: no done --reviewed without a reviewer",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v todonauta >/dev/null 2>&1 || exit 0; exec todonauta review-gate",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v todonauta >/dev/null 2>&1 || exit 0; exec todonauta todo hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v todonauta >/dev/null 2>&1 || exit 0; exec todonauta todo hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v todonauta >/dev/null 2>&1 || exit 0; exec todonauta todo hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

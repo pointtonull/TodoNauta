@@ -1,0 +1,15 @@
+{
+  "name": "todonauta",
+  "description": "TodoNauta's Claude Code plugin, from its own repository",
+  "owner": {
+    "name": "TodoNauta"
+  },
+  "plugins": [
+    {
+      "name": "todonauta",
+      "description": "The TODO.md list head for Claude, the session named after its task, and /todonauta:done",
+      "source": "./src/todonauta/claude",
+      "license": "MIT"
+    }
+  ]
+}

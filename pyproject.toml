@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "todonauta"
+version = "0.1.0"
+description = "A terminal project picker and a TODO.md task list that you and your agents work from"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+# The picker (`todonauta.picker`, bare `tn`, `tn ls`, `new`, `open`); it loads only on that path, never for `tn todo`.
+dependencies = ["click>=8.1"]
+
+[project.optional-dependencies]
+# `tn fausti` sets an iTerm2 window variable, `todonauta.fausti_watch` moves the tabs and `-w split|window` opens a
+# pane, which only iTerm2's Python API can do; nothing else needs it. The watcher leans on `App` keeping itself
+# current; from 2.22 on (the floor is 2.25) `App.async_refresh` guards against a phantom tab: a focus event for a
+# tab the layout lacks.
+iterm2 = ["iterm2>=2.25"]
+
+[project.scripts]
+tn = "todonauta.cli:main"
+todonauta = "todonauta.cli:main"
+
+[dependency-groups]
+# iterm2 lets tests/test_fausti.py and tests/test_fausti_watch.py check that their fakes stand for calls the library has.
+dev = ["iterm2>=2.9", "pytest"]
+
+# An allow-list: only the package ships. Hatchling's default sdist takes every file git does not ignore.
+[tool.hatch.build.targets.sdist]
+only-include = ["src"]

@@ -1,0 +1,15 @@
+---
+description: Close this session and leave its task blocked
+argument-hint: [why it is blocked]
+allowed-tools: Bash(todonauta todo:*), Bash(todonauta close:*)
+disable-model-invocation: true
+---
+
+The user typed `/block`: this session's task cannot go on now, so mark the task `[b]` and close the session. $ARGUMENTS
+
+Run `tn` by its long name, `todonauta`, as written below and wherever what it prints names it: another command called `tn` may come first on the PATH.
+
+1. **Find the task(s).** The `[-]` task(s) this session was started on (named in the prompt that began it; `todonauta todo up-next` lists the ones in progress). Never touch another session's `[-]`. Do not run `todonauta todo done`, `todonauta todo drop` or `todonauta todo moved`: blocking is not finishing. No project `TODO.md` or no task of its own: nothing to block, go to 4.
+2. **Say why, and word what unblocks it.** The words after `/block` are the reason; with none, say in one line what stops the work (what is missing, who or what it waits on). The reason goes in the reply, and `TODO.md` holds no notes, so the task's own text is not reworded. What would unblock it becomes a task of its own, one per blocked task: the action that removes the block, not the reason, worded `task: subtask` (the blocked task's labels, then a headline of one idea; `todonauta todo head` shows the list). When the block is a decision or a thing only the user can do, the task says so (`demo: decide the key format`). Skip the task only if the head already holds an open one for it. Do not start new work and do not run checks: the user wants out.
+3. **Block it.** First `todonauta close --dry-run`: if it refuses (exit 2), the session cannot be closed, so block nothing, say so in the reply and stop (the task stays `[-]`). Otherwise run `todonauta todo block "<unique piece of its text>" --unblock "<the task that unblocks it>"` for each task, by text, never by number. It marks the task `[b]` and adds that task to Current in the same write, so the list does not wait for the session to end. It refuses a line over 200 characters and writes nothing then: shorten it and run it again. An open task with the same words is not added twice (it says so). If it refuses because another running session holds the task too, the task stays `[-]` for that session: say so. Any other failure: say so and go on; the plugin's hook still marks the task `[b]` when the session closes (with no task added for it).
+4. **Close**, as the very last tool call: `todonauta close`. It returns at once and closes the session a few seconds after this turn ends, so the reply still renders and the Stop hooks run. Then write the reply and make no other tool call: name each task left `[b]`, the reason, and the task that unblocks it. `todonauta todo start "<its text>"`, or resuming the session, takes the blocked task back to `[-]`; finishing the unblocking task does not do it. If the close refuses now (exit 2), say so: the session stays open with its task `[b]`.

@@ -1,0 +1,6 @@
+__pycache__/
+.pytest_cache/
+.venv/
+dist/
+# the package's nvim plugin: a global "nvim/" ignore rule must not hide it
+!/src/todonauta/nvim/

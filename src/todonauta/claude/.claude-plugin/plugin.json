@@ -1,0 +1,7 @@
+{
+  "name": "todonauta",
+  "version": "0.1.0",
+  "description": "Give Claude Code the head of the project's TODO.md list at session start and when it changes, name the session after its [-] task, and mark that task [b] when the session closes with it unfinished, and deny `tn todo done --reviewed` unless a reviewer agent ran in the session. Needs the tn command (the todonauta package) on PATH.",
+  "license": "MIT",
+  "keywords": ["todo", "tasks", "hooks"]
+}
