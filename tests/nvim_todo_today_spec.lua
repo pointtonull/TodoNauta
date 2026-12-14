@@ -77,6 +77,9 @@ end
 -- ---- stand-ins ------------------------------------------------------------------------------------------------------
 
 local calls, pending, typeahead, pastes = {}, nil, 0, 0
+-- `tn todo sort --check`, asked before any step (ADR-074's lock, for a sort from a shell): not a step, so it is kept apart from
+-- `calls` and answers "free" unless a case sets `lock_answer`
+local probes, lock_answer = {}, nil
 local ANSWERS = {
   import = { code = 0, stdout = "nothing to import from todo.d/\nproj: 0 in progress", stderr = "" },
   delegate = { code = 0, stdout = "nothing to delegate to other projects", stderr = "" },
@@ -89,6 +92,7 @@ local ANSWERS = {
 --- ANSWERS). An asynchronous call (the sort) is left in `pending`: the case ends it with `finish_sort`.
 local function fake(answer)
   calls, pending, typeahead, pastes = {}, nil, 0, 0
+  probes, lock_answer = {}, nil
   notes = {}
   vim.fn.delete(today.lock_dir, "rf")
   today.sorting = nil
@@ -101,6 +105,18 @@ local function fake(answer)
     pastes = pastes + 1
   end
   today.system = function(cmd, opts, on_exit)
+    if cmd[#cmd] == "--check" then
+      table.insert(probes, { cmd = cmd, cwd = opts.cwd })
+      local res = lock_answer or { code = 0, stdout = "no sort of /x/TODO.md is running", stderr = "" }
+      return {
+        wait = function()
+          if res.raise then
+            error(res.raise)
+          end
+          return res
+        end,
+      }
+    end
     local verb = cmd[#default_command + 1]
     local res = (answer and answer(verb, cmd, opts)) or ANSWERS[verb] or { code = 0, stdout = "", stderr = "" }
     table.insert(calls, { cmd = cmd, cwd = opts.cwd, async = on_exit ~= nil })
@@ -198,8 +214,9 @@ test("`command` is how the verbs start", function()
     end
   end)()
   today.today()
-  eq(calls[1].cmd, { PY, "-m", "todonauta", "todo", "import" })
-  eq(calls[5].cmd, { PY, "-m", "todonauta", "todo", "fmt" })
+  eq(calls[1].cmd, { PY, "-m", "todonauta", "todo", "sort", "--check" }, "the lock is asked first, with the same command")
+  eq(calls[2].cmd, { PY, "-m", "todonauta", "todo", "import" })
+  eq(calls[6].cmd, { PY, "-m", "todonauta", "todo", "fmt" })
 end)
 
 test("one note says what the steps did, in one line", function()
@@ -476,6 +493,68 @@ test("a sort that ends late does not remove the lock of a newer one", function()
   vim.fn.delete(today.lock_file(dir))
 end)
 
+test("a sort started outside nvim holds `tn`'s lock: `,mtt` asks it first and, refused, saves nothing and runs no step", function()
+  fake()
+  local dir, file = project(LIST)
+  local text = vim.fn.readfile(file)
+  vim.api.nvim_buf_set_lines(0, -1, -1, false, { "- [ ] z: typed, not saved" })
+  lock_answer = {
+    code = 1,
+    stdout = "",
+    stderr = "tn todo: another sort of /x/TODO.md is running (pid 777); nothing was written (wait for it, or stop it)",
+  }
+  eq(today.today(), false)
+  eq(probes, { { cmd = { "tn", "todo", "sort", "--check" }, cwd = dir } })
+  eq(calls, {}, "no step ran")
+  eq(vim.fn.readfile(file), text, "the buffer was not saved")
+  eq(vim.bo.modified, true, "and keeps the edit")
+  eq(#notes, 1)
+  eq(notes[1].level, vim.log.levels.WARN)
+  eq(notes[1].msg, ",mtt did nothing: another sort of /x/TODO.md is running (pid 777); nothing was written (wait for it, or stop it)")
+  eq(today.sorting, nil)
+  eq(lock_names(), {}, "and no pid file of its own is left")
+end)
+
+test("a lock that cannot be taken refuses `,mtt` too, the answer is one line of the note", function()
+  fake()
+  project(LIST)
+  lock_answer = { code = 1, stdout = "", stderr = "tn todo: cannot take the sort lock (Not a directory); nothing was written\nmore" }
+  eq(today.today(), false)
+  eq(calls, {})
+  eq(notes[1].msg, ",mtt did nothing: cannot take the sort lock (Not a directory); nothing was written")
+end)
+
+test("a `tn` that cannot answer the lock question does not stop `,mtt`: the sort's own lock still guards the write", function()
+  for _, answer in ipairs({
+    { code = 2, stdout = "", stderr = "tn todo: error: unrecognized arguments: --check" }, -- a `tn` from before `--check`
+    { raise = "ENOENT: no such file or directory" }, -- cannot start: the first step says so
+  }) do
+    fake()
+    project(LIST)
+    lock_answer = answer
+    eq(today.today(), true, vim.inspect(answer))
+    eq(#probes, 1)
+    eq(#calls, 6, "the five steps and the sort ran")
+    finish_sort({ code = 0, stdout = "", stderr = "" })
+  end
+end)
+
+test("the lock is asked once per `,mtt`, before the pid files of this and another nvim are read", function()
+  fake()
+  local dir = project(LIST)
+  vim.fn.mkdir(today.lock_dir, "p")
+  vim.fn.writefile({ "777" }, today.lock_file(dir))
+  today.sort_alive = function(pid)
+    return pid == 777
+  end
+  eq(today.today(), false)
+  eq(#probes, 0, "another nvim's sort is named by its pid file, with no process started")
+  today.sorting = {}
+  eq(today.today(), false)
+  eq(#probes, 0, "and this nvim's own sort too")
+  today.sorting = nil
+end)
+
 -- ---- how a sort ends ------------------------------------------------------------------------------------------------------
 
 test("a sort that wrote its ranking reloads the buffer and says so", function()
@@ -583,22 +662,321 @@ test("edits made while it was sorted win: the sorted file is dropped, the buffer
   eq(lock_names(), {})
 end)
 
-test("the edits that the sorter's [e] key made are named in the note, to redo", function()
+-- ---- the sorter's [e] edit, with unsaved edits in the buffer --------------------------------------------------------------
+
+-- The sorter's `[e]` key lets the user drop, reword or add the options while comparing them, and `sort` writes that: the sorted
+-- file holds tasks that are changed, not only reordered. The buffer's unsaved edits win over the order, but must not wipe the
+-- `[e]` edit (the tasks it dropped would come back and the ones it added be gone): it is merged into the buffer, three-way,
+-- from the text the sort started from. The sort writes only when the file is what it read, so the sorted file is that text plus
+-- the `[e]` changes, in a new order.
+local function backlog(...)
+  return vim.list_extend({ "# Current", "", "- [-] doing", "", "# Backlog", "" }, { ... })
+end
+local E_BASE = backlog("- [ ] alpha", "- [ ] beta", "- [ ] gamma", "- [ ] delta")
+
+local function set_task(line, text)
+  vim.api.nvim_buf_set_lines(0, line - 1, line, false, { "- [ ] " .. text })
+end
+
+local function at_width(columns, fn)
+  return function()
+    local before = vim.o.columns
+    vim.o.columns = columns
+    local ok, err = pcall(fn)
+    vim.o.columns = before
+    if not ok then
+      error(err, 0)
+    end
+  end
+end
+
+--- `,mtt` on `base` (E_BASE by default), then `edit()` in the buffer, unsaved, and the sort has written `sorted` when it ends.
+--- Returns the file.
+local function e_edit_during_sort(base, edit, sorted)
   fake()
-  project(LIST)
+  local _, file = project(base or E_BASE)
   today.today()
-  vim.api.nvim_buf_set_lines(0, 9, 9, false, { "- [ ] e: typed meanwhile" })
-  finish_sort({
-    code = 0,
-    stdout = "options edited with [e] (Backlog): 1 removed, 0 added\n  removed: - [ ] b: one\nsorted /x\n",
-    stderr = "",
-  })
-  eq(
-    notes[#notes].msg,
-    "Backlog: edits made while it was sorted, sorting again (the comparisons are cached) ([e]: 1 removed, 0 added | removed: b: one not kept: redo)"
-  )
+  notes = {}
+  edit()
+  vim.fn.writefile(sorted, file)
+  return file
+end
+
+--- The first sort has ended: the buffer `b` holds `expected` (its edits and the `[e]` edit, no duplicate), saved, on disk; one
+--- note says the sort runs again and holds every one of `parts`; the second sort is running. Then it ends, the file as it is.
+local function assert_e_kept(b, file, expected, parts)
+  eq(#notes, 1, vim.inspect(notes))
+  eq(notes[1].level, vim.log.levels.INFO)
+  assert(notes[1].msg:find("sorting again", 1, true), notes[1].msg)
+  for _, part in ipairs(parts) do
+    assert(notes[1].msg:find(part, 1, true), ("%q is not in: %s"):format(part, notes[1].msg))
+  end
+  assert(not notes[1].msg:find("\n", 1, true), "one line")
+  eq(vim.api.nvim_buf_get_lines(b, 0, -1, false), expected)
+  eq(vim.bo[b].modified, false)
+  eq(vim.fn.readfile(file), expected)
+  eq(#calls, 7, "a second sort")
+  eq(today.sorting ~= nil, true, "the second sort is running")
   finish_sort({ code = 0, stdout = "", stderr = "" })
-end)
+  eq(today.sorting, nil)
+end
+
+-- beta dropped and epsilon added with [e], the order changed, and gamma edited in the buffer meanwhile
+local E1_SORTED = backlog("- [ ] delta", "- [ ] epsilon", "- [ ] alpha", "- [ ] gamma")
+-- the added task takes the place of the dropped one: where the sort's order put it means nothing to the next sort
+local E1_EXPECTED = backlog("- [ ] alpha", "- [ ] epsilon", "- [ ] gamma, edited", "- [ ] delta")
+local E1_PARTS = { "kept [e]: 1 removed, 1 added", "| removed: beta | added: epsilon" }
+
+local function e1()
+  return e_edit_during_sort(nil, function()
+    set_task(9, "gamma, edited")
+  end, E1_SORTED)
+end
+
+test("unsaved edits and the sorter's [e] edit: both are kept, the order is dropped", at_width(200, function()
+  local file = e1()
+  finish_sort({ code = 0, stdout = "sorted /x\n", stderr = "" })
+  assert_e_kept(0, file, E1_EXPECTED, E1_PARTS)
+end))
+
+test("the [e] edit is read from the sorted file, not from what the sort printed", at_width(200, function()
+  local file = e1()
+  -- a report that says nothing of the edit the file shows (or one the file does not show): the file is the record
+  finish_sort({ code = 0, stdout = "options edited with [e] (Backlog): 9 removed, 9 added\n", stderr = "" })
+  assert_e_kept(0, file, E1_EXPECTED, E1_PARTS)
+end))
+
+test("edits only (no [e] edit): the note is the one it always was, with nothing about [e]", at_width(200, function()
+  local file = e_edit_during_sort(nil, function()
+    vim.api.nvim_buf_set_lines(0, 10, 10, false, { "- [ ] typed meanwhile" })
+  end, backlog("- [ ] delta", "- [ ] gamma", "- [ ] beta", "- [ ] alpha"))
+  -- a report the file does not show
+  finish_sort({ code = 0, stdout = "options edited with [e] (Backlog): 2 removed, 1 added\n  removed: - [ ] x\n", stderr = "" })
+  eq(notes[1].msg, "Backlog: edits made while it was sorted, sorting again (the comparisons are cached)")
+  eq(vim.fn.readfile(file), backlog("- [ ] alpha", "- [ ] beta", "- [ ] gamma", "- [ ] delta", "- [ ] typed meanwhile"))
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+end))
+
+-- `u` is the sorted file, the [e] edit in it; redo is the merge
+local function assert_undo_redo(b)
+  vim.cmd("buffer " .. b)
+  vim.cmd("silent undo")
+  eq(vim.api.nvim_buf_get_lines(b, 0, -1, false), E1_SORTED, "u takes back the edits and the merge, not the reload too")
+  vim.cmd("silent redo")
+  eq(vim.api.nvim_buf_get_lines(b, 0, -1, false), E1_EXPECTED)
+  vim.cmd("silent update")
+end
+
+test("u after the [e] edit was kept gives the sorted file, redo the merge", at_width(200, function()
+  local file = e1()
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  local b = vim.api.nvim_get_current_buf()
+  eq(buf(), E1_EXPECTED)
+  vim.cmd("silent undo")
+  eq(buf(), E1_SORTED)
+  vim.cmd("silent redo")
+  eq(buf(), E1_EXPECTED)
+  vim.cmd("silent update")
+  assert_e_kept(b, file, E1_EXPECTED, E1_PARTS)
+end))
+
+test("the [e] edit is kept, and u and redo work, while another window was current", at_width(200, function()
+  local file = e1()
+  local b = vim.api.nvim_get_current_buf()
+  vim.cmd("vsplit | enew")
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  eq(vim.api.nvim_buf_get_lines(b, 0, -1, false), E1_EXPECTED)
+  assert_undo_redo(b)
+  assert_e_kept(b, file, E1_EXPECTED, E1_PARTS)
+  pcall(vim.cmd, "only")
+end))
+
+test("the [e] edit is kept, and u and redo work, while the buffer was hidden", at_width(200, function()
+  local hidden = vim.o.hidden
+  vim.o.hidden = true
+  local ok, err = pcall(function()
+    local file = e1()
+    local b = vim.api.nvim_get_current_buf()
+    vim.cmd("enew")
+    eq(#vim.fn.win_findbuf(b), 0)
+    finish_sort({ code = 0, stdout = "", stderr = "" })
+    eq(vim.api.nvim_buf_get_lines(b, 0, -1, false), E1_EXPECTED)
+    assert_undo_redo(b)
+    assert_e_kept(b, file, E1_EXPECTED, E1_PARTS)
+  end)
+  vim.o.hidden = hidden
+  if not ok then
+    error(err, 0)
+  end
+end))
+
+test("an [e] reword of a task the buffer did not touch lands in place, next to the buffer's own edit", at_width(200, function()
+  local file = e_edit_during_sort(nil, function()
+    set_task(7, "alpha, edited")
+  end, backlog("- [ ] gamma", "- [ ] beta two", "- [ ] delta", "- [ ] alpha"))
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  assert_e_kept(0, file, backlog("- [ ] alpha, edited", "- [ ] beta two", "- [ ] gamma", "- [ ] delta"), {
+    "kept [e]: 1 removed, 1 added",
+    "| removed: beta | added: beta two",
+  })
+end))
+
+test("the buffer reworded a task the way [e] did: one copy, no warning about it", at_width(200, function()
+  local file = e_edit_during_sort(nil, function()
+    set_task(8, "beta two")
+  end, backlog("- [ ] gamma", "- [ ] beta two", "- [ ] delta", "- [ ] alpha"))
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  assert(not notes[1].msg:find("clash", 1, true), "the same text on both sides is no clash: " .. notes[1].msg)
+  assert_e_kept(0, file, backlog("- [ ] alpha", "- [ ] beta two", "- [ ] gamma", "- [ ] delta"), {
+    "kept [e]: 1 removed, 1 added;",
+    "| removed: beta | added: beta two",
+  })
+end))
+
+-- the same task changed on both sides: the merge keeps both texts (the buffer's first) and the note says to look
+test("the buffer and [e] reworded the same task differently: both stay, and the note says to check", at_width(200, function()
+  local file = e_edit_during_sort(nil, function()
+    set_task(8, "beta, edited")
+  end, backlog("- [ ] gamma", "- [ ] beta two", "- [ ] delta", "- [ ] alpha"))
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  assert_e_kept(0, file, backlog("- [ ] alpha", "- [ ] beta, edited", "- [ ] beta two", "- [ ] gamma", "- [ ] delta"), {
+    "kept [e]: 1 removed, 1 added (1 clash: check)",
+    "| removed: beta | added: beta two",
+  })
+end))
+
+test("[e] dropped a task the buffer edited: the buffer's edit stays, and the note says to check", at_width(200, function()
+  local file = e_edit_during_sort(nil, function()
+    set_task(8, "beta, edited")
+  end, backlog("- [ ] delta", "- [ ] alpha", "- [ ] gamma"))
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  assert_e_kept(0, file, backlog("- [ ] alpha", "- [ ] beta, edited", "- [ ] gamma", "- [ ] delta"), {
+    "kept [e]: 1 removed, 0 added (1 clash: check)",
+    "| removed: beta",
+  })
+end))
+
+test("a task [e] added is not doubled when the buffer already has it", at_width(200, function()
+  local file = e_edit_during_sort(nil, function()
+    vim.api.nvim_buf_set_lines(0, 10, 10, false, { "- [ ] epsilon" }) -- typed at the end of the Backlog
+  end, backlog("- [ ] delta", "- [ ] epsilon", "- [ ] alpha", "- [ ] beta", "- [ ] gamma"))
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  assert_e_kept(0, file, backlog("- [ ] alpha", "- [ ] beta", "- [ ] gamma", "- [ ] delta", "- [ ] epsilon"), {
+    "kept [e]: 0 removed, 1 added",
+    "| added: epsilon",
+  })
+end))
+
+test("the [e] edit left fewer than two open tasks: it is kept, unsaved, and the sort does not run again", at_width(200, function()
+  e_edit_during_sort(backlog("- [ ] alpha", "- [ ] beta"), function()
+    set_task(7, "alpha, edited")
+  end, backlog("- [ ] alpha"))
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  eq(#calls, 6, "no second sort")
+  eq(today.sorting, nil)
+  eq(#notes, 1, vim.inspect(notes))
+  eq(notes[1].level, vim.log.levels.INFO)
+  assert(notes[1].msg:find("nothing to sort again", 1, true), notes[1].msg)
+  assert(notes[1].msg:find("kept [e]: 1 removed, 0 added", 1, true), notes[1].msg)
+  assert(notes[1].msg:find("| removed: beta", 1, true), notes[1].msg)
+  eq(buf(), backlog("- [ ] alpha, edited"))
+  eq(vim.bo.modified, true, "the edits are kept in the buffer, not saved: nothing waits on them")
+end))
+
+-- A note is cut at the screen width (`one_line`), and the warning about a clash is what must not be cut: the kept counts and the
+-- warning come first, the task texts last. 80 columns is a headless nvim's, 120 a small terminal's.
+for _, columns in ipairs({ 80, 120 }) do
+  test(("the clash warning of a kept [e] edit is in the note on a screen %d columns wide (second sort)"):format(columns), at_width(columns, function()
+    e_edit_during_sort(nil, function()
+      set_task(8, "beta, edited")
+    end, backlog("- [ ] delta", "- [ ] alpha", "- [ ] gamma"))
+    finish_sort({ code = 0, stdout = "", stderr = "" })
+    eq(#notes, 1, vim.inspect(notes))
+    assert(vim.startswith(notes[1].msg, "Backlog: kept [e]: 1 removed, 0 added (1 clash: check)"), notes[1].msg)
+    assert(vim.fn.strchars(notes[1].msg) <= columns - 12, "cut to the screen: " .. notes[1].msg)
+    finish_sort({ code = 0, stdout = "", stderr = "" })
+  end))
+
+  -- the buffer marks alpha done, [e] drops alpha: the merge keeps the buffer's line, so one open task is left
+  test(("the same on a screen %d columns wide when there is nothing to sort again"):format(columns), at_width(columns, function()
+    e_edit_during_sort(backlog("- [ ] alpha", "- [ ] beta"), function()
+      vim.api.nvim_buf_set_lines(0, 6, 7, false, { "- [x] alpha" })
+    end, backlog("- [ ] beta"))
+    finish_sort({ code = 0, stdout = "", stderr = "" })
+    eq(#calls, 6, "no second sort")
+    eq(#notes, 1, vim.inspect(notes))
+    assert(vim.startswith(notes[1].msg, "Backlog: kept [e]: 1 removed, 0 added (1 clash: check)"), notes[1].msg)
+    assert(vim.fn.strchars(notes[1].msg) <= columns - 12, "cut to the screen: " .. notes[1].msg)
+    eq(buf(), backlog("- [x] alpha", "- [ ] beta"))
+    eq(vim.bo.modified, true)
+  end))
+end
+
+test("the [e] edit kept but the buffer cannot be saved: one warning that holds it, and the buffer keeps both", at_width(200, function()
+  e1()
+  local group = vim.api.nvim_create_augroup("TodonautaTodaySpecFailingSave", { clear = true })
+  vim.api.nvim_create_autocmd("BufWritePre", {
+    group = group,
+    buffer = 0,
+    callback = function()
+      error("disk full")
+    end,
+  })
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  vim.api.nvim_del_augroup_by_id(group)
+  eq(#calls, 6, "no second sort")
+  eq(#notes, 1, vim.inspect(notes))
+  eq(notes[1].level, vim.log.levels.WARN)
+  assert(notes[1].msg:find("not saved, no second sort", 1, true), notes[1].msg)
+  assert(notes[1].msg:find("removed: beta | added: epsilon", 1, true), notes[1].msg)
+  eq(buf(), E1_EXPECTED)
+  eq(vim.bo.modified, true)
+end))
+
+test("a task the [e] edit dropped above the cursor does not move the cursor off its task", at_width(200, function()
+  e_edit_during_sort(nil, function()
+    set_task(9, "gamma, edited")
+    vim.api.nvim_win_set_cursor(0, { 9, 4 })
+  end, backlog("- [ ] delta", "- [ ] beta", "- [ ] gamma")) -- alpha, above the cursor, dropped
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  eq(vim.list_slice(buf(), 7, 9), { "- [ ] beta", "- [ ] gamma, edited", "- [ ] delta" })
+  eq(vim.api.nvim_win_get_cursor(0), { 8, 4 }, "still on gamma, edited")
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+end))
+
+-- A task the [e] edit of a comparison of Current added goes back into Current, not into the Backlog, when the buffer has edits
+-- of its own: the added tasks go at the end of their section's open tasks, or in the place of the one they replace.
+local function current_with(...)
+  return vim.list_extend({ "# Current", "", "- [-] doing" }, vim.list_extend({ ... }, { "", "# Backlog", "", "- [ ] later" }))
+end
+
+test("a task [e] added to Current while the buffer has edits lands in Current", at_width(200, function()
+  local file = e_edit_during_sort(current_with("- [ ] alpha", "- [ ] beta"), function()
+    vim.api.nvim_buf_set_lines(0, 8, 9, false, { "- [ ] later, edited" }) -- the Backlog's task
+  end, current_with("- [ ] beta", "- [ ] alpha", "- [ ] gamma"))
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  eq(buf(), { "# Current", "", "- [-] doing", "- [ ] alpha", "- [ ] beta", "- [ ] gamma", "", "# Backlog", "", "- [ ] later, edited" })
+  eq(vim.fn.readfile(file), buf())
+  assert(notes[1].msg:find("kept [e]: 0 removed, 1 added", 1, true), notes[1].msg)
+  assert(vim.startswith(notes[1].msg, "Current: kept [e]"), notes[1].msg)
+  eq(calls[#calls].cmd, { "tn", "todo", "sort", "Current" })
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+end))
+
+test("[e] edits of Current and of the Backlog each stay in their own section", at_width(200, function()
+  local base = { "# Current", "", "- [-] doing", "- [ ] one", "- [ ] two", "", "# Backlog", "", "- [ ] three", "- [ ] four" }
+  local sorted =
+    { "# Current", "", "- [-] doing", "- [ ] two", "- [ ] one", "- [ ] one b", "", "# Backlog", "", "- [ ] four", "- [ ] three", "- [ ] three b" }
+  e_edit_during_sort(base, function()
+    vim.api.nvim_buf_set_lines(0, 2, 3, false, { "- [-] doing, edited" })
+  end, sorted)
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+  eq(buf(), {
+    "# Current", "", "- [-] doing, edited", "- [ ] one", "- [ ] two", "- [ ] one b", "",
+    "# Backlog", "", "- [ ] three", "- [ ] four", "- [ ] three b",
+  })
+  finish_sort({ code = 0, stdout = "", stderr = "" })
+end))
 
 test("edits that leave fewer than two open tasks to rank start no second sort", function()
   local file
@@ -696,12 +1074,48 @@ test("`,mtt` in a response form does nothing and says why", function()
   undo()
 end)
 
+-- ---- the three-way merge itself ---------------------------------------------------------------------------------------------
+
+local merge = require("todonauta_merge")
+
+test("merge3: changes that share no line are all applied", function()
+  local base = { "a", "b", "c", "d" }
+  eq({ merge.merge3(base, { "a", "B", "c", "d" }, { "a", "b", "c", "D" }) }, { { "a", "B", "c", "D" }, 0 })
+  -- neighbours are not a clash: two adjacent tasks changed, one on each side
+  eq({ merge.merge3(base, { "a", "B", "c", "d" }, { "a", "b", "C", "d" }) }, { { "a", "B", "C", "d" }, 0 })
+end)
+
+test("merge3: one side unchanged, or both the same, gives the other", function()
+  local base = { "a", "b" }
+  eq({ merge.merge3(base, base, { "a", "x" }) }, { { "a", "x" }, 0 })
+  eq({ merge.merge3(base, { "a", "x" }, base) }, { { "a", "x" }, 0 })
+  eq({ merge.merge3(base, { "a", "x" }, { "a", "x" }) }, { { "a", "x" }, 0 })
+end)
+
+test("merge3: the same lines changed on both sides keep both versions, ours first, and count one clash", function()
+  eq({ merge.merge3({ "a", "b", "c" }, { "a", "mine", "c" }, { "a", "theirs", "c" }) }, { { "a", "mine", "theirs", "c" }, 1 })
+  -- one side drops what the other edits: the edit stays, so nothing is lost
+  eq({ merge.merge3({ "a", "b", "c" }, { "a", "b2", "c" }, { "a", "c" }) }, { { "a", "b2", "c" }, 1 })
+end)
+
+test("merge3: two insertions at the same place are both kept and are no clash; equal ones are one", function()
+  eq({ merge.merge3({ "a", "b" }, { "a", "x", "b" }, { "a", "y", "b" }) }, { { "a", "x", "y", "b" }, 0 })
+  eq({ merge.merge3({ "a", "b" }, { "a", "x", "b" }, { "a", "x", "b" }) }, { { "a", "x", "b" }, 0 })
+end)
+
+test("map_row: a row moves with the changes above it, and a changed row goes to the start of its replacement", function()
+  eq(merge.map_row({ "a", "b", "c" }, { "a", "c" }, 3), 2, "a line above was dropped")
+  eq(merge.map_row({ "a", "b", "c" }, { "x", "a", "b", "c" }, 2), 3, "a line above was added")
+  eq(merge.map_row({ "a", "b", "c" }, { "a", "b1", "b2", "c" }, 2), 2, "its own line was changed")
+  eq(merge.map_row({ "a" }, {}, 1), 1, "never below the first row")
+end)
+
 -- ---- the real `tn todo` -------------------------------------------------------------------------------------------------
 
 -- A sorter that reverses what it is given and logs how it was called; the waiting one holds until `go` exists, the user still
--- comparing pairs.
+-- comparing pairs. The editing one is the `[e]` key used: it drops `b: one` and adds `e: new` (once: it runs twice).
 local HOME = assert(os.getenv("HOME"))
-local function make_sorter(name, waits)
+local function make_sorter(name, waits, edits)
   local path = HOME .. "/" .. name
   vim.fn.writefile({
     "#!" .. PY,
@@ -715,6 +1129,8 @@ local function make_sorter(name, waits)
     waits and "    time.sleep(0.05)" or "pass",
     "src, dst = args[-1], args[args.index('-o') + 1]",
     "lines = open(src).read().splitlines()",
+    edits and "lines = [line for line in lines if 'b: one' not in line]" or "pass",
+    edits and "lines += [] if '- [ ] e: new' in lines else ['- [ ] e: new']" or "pass",
     "open(dst, 'w').write('\\n'.join(reversed(lines)) + '\\n')",
   }, path)
   vim.fn.setfperm(path, "rwxr-xr-x")
@@ -791,6 +1207,29 @@ test("real tn todo: a configured sorter ranks the Backlog in the background and 
   eq(vim.fn.glob(today.lock_dir .. "/*", false, true), {})
 end)
 
+test("real tn todo: a configured sorter ranks Current as well as the Backlog, each in its own section", function()
+  real()
+  local sorter = make_sorter("my-sorter", false)
+  configure(sorter)
+  local _, file = project({
+    "# Current", "", "- [ ] f: first", "- [ ] g: second", "", "# Backlog", "", "- [ ] b: one", "- [ ] c: two", "",
+  })
+  eq(today.sections_to_sort(0), { "Current", "Backlog" })
+  eq(today.today(), true)
+  wait_for(function()
+    return sorted_notes() ~= nil
+  end, "the sort to end")
+  eq(sorted_notes().msg, "Current and Backlog sorted")
+  local lines = vim.fn.readfile(file)
+  eq(vim.list_slice(lines, 3, 4), { "- [ ] g: second", "- [ ] f: first" }, "Current was ranked")
+  eq(vim.list_slice(lines, 8, 9), { "- [ ] c: two", "- [ ] b: one" }, "the Backlog was ranked")
+  eq(lines[1] .. lines[6], "# Current# Backlog", "no task crossed a heading")
+  eq(vim.list_slice(buf(), 3, 4), { "- [ ] g: second", "- [ ] f: first" }, "the buffer was reloaded")
+  eq(vim.bo.modified, false)
+  eq(today.sorting, nil)
+  eq(vim.fn.glob(today.lock_dir .. "/*", false, true), {})
+end)
+
 test("real tn todo: a real sort process is a sort to `sort_alive`, anything else is not", function()
   real()
   local sorter = make_sorter("waiting-sorter", true)
@@ -822,6 +1261,46 @@ test("real tn todo: a real sort process is a sort to `sort_alive`, anything else
   vim.fn.delete(HOME .. "/go")
 end)
 
+test("real tn todo: a sort started from a shell stops `,mtt` before it saves or imports, and the list is free when that sort ends", function()
+  real()
+  local sorter = make_sorter("shell-sorter", true)
+  configure(sorter)
+  vim.fn.delete(HOME .. "/go")
+  vim.fn.delete(sorter .. ".log")
+  local dir, file = project({ "# Backlog", "", "- [ ] b: one", "- [ ] c: two", "" })
+  -- started outside this nvim: it leaves no pid file of the plugin's, only `tn`'s own lock
+  local sort = vim.system({ PY, "-m", "todonauta", "todo", "sort" }, { cwd = dir, text = true })
+  wait_for(function()
+    return vim.uv.fs_stat(sorter .. ".log") ~= nil
+  end, "the sorter to start")
+  eq(vim.fn.glob(today.lock_dir .. "/*", false, true), {}, "the plugin's pid file knows nothing of it")
+  vim.fn.mkdir(dir .. "/todo.d", "p")
+  vim.fn.writefile({ "- [ ] e: queued meanwhile" }, dir .. "/todo.d/queue.md")
+  vim.api.nvim_buf_set_lines(0, -1, -1, false, { "- [ ] f: typed, not saved" })
+  local before = vim.fn.readfile(file)
+  notes = {}
+  eq(today.today(), false)
+  eq(#notes, 1, vim.inspect(messages()))
+  eq(notes[1].level, vim.log.levels.WARN)
+  assert(notes[1].msg:find(("is running (pid %d)"):format(sort.pid), 1, true), notes[1].msg)
+  assert(notes[1].msg:find("^,mtt did nothing: another sort of .*TODO%.md is running"), notes[1].msg)
+  eq(vim.fn.readfile(file), before, "nothing was saved")
+  eq(vim.bo.modified, true, "the edit stays in the buffer")
+  eq(vim.fn.filereadable(dir .. "/todo.d/queue.md"), 1, "the inbox was not imported")
+  -- the sort ends: the lock goes with it, and `,mtt` runs
+  vim.fn.writefile({}, HOME .. "/go")
+  local done = sort:wait(30000)
+  eq(done.code, 0, done.stderr)
+  vim.cmd("silent edit!")
+  notes = {}
+  eq(today.today(), true, vim.inspect(messages()))
+  assert(notes[1].msg:find("imported 1 task(s) from todo.d/", 1, true), notes[1].msg)
+  wait_for(function()
+    return sorted_notes() ~= nil
+  end, "the sort of `,mtt` to end")
+  vim.fn.delete(HOME .. "/go")
+end)
+
 test("real tn todo: edits made while a real sort waits win, and the sort runs again on them", function()
   real()
   local sorter = make_sorter("waiting-sorter", true)
@@ -849,6 +1328,39 @@ test("real tn todo: edits made while a real sort waits win, and the sort runs ag
   )
   eq(vim.bo.modified, false)
   eq(buf(), lines)
+  eq(today.sorting, nil)
+  vim.fn.delete(HOME .. "/go")
+end)
+
+test("real tn todo: the sorter's [e] edit and the unsaved edits both land, and the sort runs again on them", function()
+  real()
+  local sorter = make_sorter("editing-sorter", true, true)
+  configure(sorter)
+  vim.fn.delete(HOME .. "/go")
+  vim.fn.delete(sorter .. ".log")
+  local _, file = project({ "# Backlog", "", "- [ ] b: one", "- [ ] c: two", "- [ ] d: three", "" })
+  eq(today.today(), true)
+  wait_for(function()
+    return vim.uv.fs_stat(sorter .. ".log") ~= nil
+  end, "the sorter to start")
+  set_task(4, "c: two, edited") -- unsaved, while the user compares
+  vim.fn.writefile({}, HOME .. "/go")
+  wait_for(function()
+    return sorted_notes() ~= nil and sorted_notes().msg == "Backlog sorted"
+  end, "the second sort to end")
+  local kept = vim.iter(notes):find(function(n)
+    return n.msg:find("kept [e]:", 1, true)
+  end)
+  assert(kept, vim.inspect(messages()))
+  eq(
+    kept.msg,
+    "Backlog: kept [e]: 1 removed, 1 added; edits made while it was sorted, sorting again (the comparisons are cached) | removed: b: one | added: e: new"
+  )
+  -- what the second sort ranked: the list with the [e] edit and the buffer's edit in it, reversed
+  eq(vim.list_slice(vim.fn.readfile(file), 3, 5), { "- [ ] d: three", "- [ ] c: two, edited", "- [ ] e: new" })
+  eq(#vim.fn.readfile(sorter .. ".log"), 2, "the sorter ran twice")
+  eq(buf(), vim.fn.readfile(file))
+  eq(vim.bo.modified, false)
   eq(today.sorting, nil)
   vim.fn.delete(HOME .. "/go")
 end)

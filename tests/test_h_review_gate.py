@@ -926,11 +926,13 @@ def test_a_long_command_costs_linear_time(gate, tmp_path):
     import time
 
     t = write_transcript(tmp_path)
-    start = time.perf_counter()
+    # CPU time, not wall clock: with the suite's workers and other sessions competing for the cores the same calls take 4x as long on the clock
+    # (1.9 s each for the first two, 0.25 s idle) and failed the 3 s bound, while their CPU time stays near 0.5 s; a quadratic or cubic reading is CPU work.
+    start = time.process_time()
     gate.decide(payload("env " * 20_000 + "s.todo done 'x: y'", t))
     gate.decide(payload("unset " * 20_000 + "; s.todo done 'x: y'", t))
     gate.decide(payload("`" * 20_000 + " s.todo done 'x: y'", t))
-    assert time.perf_counter() - start < 3.0
+    assert time.process_time() - start < 3.0
 
 
 @pytest.mark.parametrize("words", [230, 2_000])

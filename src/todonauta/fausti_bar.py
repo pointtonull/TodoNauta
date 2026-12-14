@@ -221,7 +221,7 @@ class Painter:
     async def async_paint(self, windows) -> None:
         """`windows`: [(window, mode)] for every window the watcher looks at, off ones included."""
         wanted = {session.session_id: (window.window_id, mode)
-                  for window, mode in windows for tab in window.tabs for session in tab.sessions}
+                  for window, mode in windows for tab in window.tabs for session in tab.all_sessions}  # the minimized too
         self.panes = {sid: pane for sid, pane in self.panes.items() if sid in wanted}
         errors = []
         for sid in wanted:

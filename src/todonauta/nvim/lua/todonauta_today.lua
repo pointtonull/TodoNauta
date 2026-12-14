@@ -18,15 +18,20 @@
 -- Then the buffer is reloaded, the keys typed and the pastes made while nvim waited are thrown away (not for what is typed
 -- during the ranking below), and when Current or Backlog has two or more open tasks `sort` runs in the background: it may
 -- wait minutes for you to compare tasks in the sorter's own pane, so nvim stays usable. It writes nothing when the file
--- changed meanwhile. Edits made in the buffer meanwhile win: the buffer is saved as it is and the sort runs again on it (the
--- comparisons are cached). What the sorter's `[e]` key edited is then not merged: the note names it, to redo. The sort outlives
--- this nvim, so its pid is kept in a file per list folder and no `,mtt` runs on that list while that process is alive.
+-- changed meanwhile. Edits made in the buffer meanwhile win over the sort's order: the buffer is saved and the sort runs again
+-- on it (the comparisons are cached). What the sorter's `[e]` key changed (tasks dropped, reworded, added) is not lost: it is
+-- read from the sorted file against the text the sort started from and merged into the buffer, three-way (`todonauta_merge`),
+-- the buffer's text first where both changed the same lines; the note says what was kept and `(N clash: check)` for those. The
+-- sort outlives this nvim, so its pid is kept in a file per list folder and no `,mtt` runs on that list while that process is
+-- alive. A sort started anywhere else (a shell, a Claude session) leaves no such file: `tn todo sort --check` asks the lock every
+-- sort takes (ADR-074) before any step, so `,mtt` does not rewrite the list under it either.
 --
 -- One note says what happened (a second message would raise a hit-enter prompt). With no `sorter` in config.toml nothing is
 -- ranked and the note says how to set one.
 local M = {}
 
 local levels = vim.log.levels
+local merge = require("todonauta_merge")
 
 M.config = { command = { "tn", "todo" } }
 
@@ -190,6 +195,19 @@ local function foreign_sort(dir)
   return nil
 end
 
+--- What `tn todo sort --check` says when a sort of the list in `dir` holds the sort lock, whoever started it (a shell, Claude,
+--- another nvim: ADR-074's flock is the one thing every sort takes), or nil when the lock is free. nil too when the answer
+--- cannot be had (a `tn` that has no `--check` says "unrecognized arguments", exit 2; one that cannot start is the first step's
+--- error): `,mtt` goes on, as before this check, and the sort's own lock still refuses a second sort. Exit 1 is a refusal:
+--- the lock is held, or cannot be taken (a guard that turns itself off would hide the overlap, ADR-074).
+function M.running_sort(dir)
+  local res = run({ "sort", "--check" }, dir)
+  if res.code ~= 1 then
+    return nil
+  end
+  return first_line((res.stderr or "") .. (res.stdout or ""), "a sort of this list is running")
+end
+
 local function write_lock(dir, pid)
   if not pid then
     return
@@ -253,6 +271,125 @@ local function task_text(line)
   return (vim.trim(line):gsub("^%- %[.%] ", ""))
 end
 
+--- One part of a note for the tasks the options edited with `[e]` dropped and wrote: `[e]: 1 removed, 2 added | removed: a |
+--- added: b | added: c`. The removed come first: a removed task is gone from the list, an added one is new. Returned in two
+--- parts, `head` (the counts, then `extra`, what must not be missed) and `tail` (` | removed: a | added: b`, "" when there are
+--- none), for a caller that puts more text between them: a note is cut at its end, so the task texts are what can go.
+local function report_text(n_removed, n_added, removed, added, extra)
+  local tail = {}
+  for _, text in ipairs(removed) do
+    table.insert(tail, " | removed: " .. text)
+  end
+  for _, text in ipairs(added) do
+    table.insert(tail, " | added: " .. text)
+  end
+  return ("[e]: %d removed, %d added%s"):format(n_removed, n_added, extra or ""), table.concat(tail)
+end
+
+--- The task lines `after` lacks (removed) and the ones it has that `before` lacks (added), as exact lines counted with their
+--- repeats and in the order of the text they come from: what changed in the tasks, not their order. A sort that reorders the
+--- open tasks changes none; one whose `[e]` edit dropped, reworded or added some does. A task has no id, so a reworded task is
+--- one removed and one added.
+local function task_changes(before, after)
+  local count = {}
+  for _, line in ipairs(before) do
+    if line:match("^%- %[.%] ") then
+      count[line] = (count[line] or 0) + 1
+    end
+  end
+  local added = {}
+  for _, line in ipairs(after) do
+    if line:match("^%- %[.%] ") then
+      if (count[line] or 0) > 0 then
+        count[line] = count[line] - 1
+      else
+        table.insert(added, line)
+      end
+    end
+  end
+  local removed = {}
+  for _, line in ipairs(before) do
+    if line:match("^%- %[.%] ") and (count[line] or 0) > 0 then
+      count[line] = count[line] - 1
+      table.insert(removed, line)
+    end
+  end
+  return removed, added
+end
+
+--- Where the open tasks of the section `name` end in `lines` (the index a new one goes to): after the last, else after the
+--- heading and its blank line, else the end of the list.
+local function open_end(lines, name)
+  local sections, heading, last = live_sections(lines), nil, nil
+  for i, line in ipairs(lines) do
+    if sections[i] == name then
+      if line == "# " .. name then
+        heading = i
+      elseif line:match("^%- %[ %] ") then
+        last = i
+      end
+    end
+  end
+  if last then
+    return last + 1
+  elseif heading then
+    return heading + 1 + (lines[heading + 1] == "" and 1 or 0)
+  end
+  return #lines + 1
+end
+
+--- `base` with the tasks of `removed` taken out and those of `added` put in, every other line where it was: the file the sort
+--- wrote (`sorted`) as if it had not reordered the tasks. The added ones go to the section they are in in `sorted` (the
+--- Backlog when that is not a list section), each section's at the place of the first task removed from it (a reword is a
+--- replacement in place, so a buffer that rewords the same task the same way meets it there), else the end of its open tasks
+--- (the next sort ranks them again).
+local function without_order(base, removed, added, sorted)
+  local gone = {}
+  for _, line in ipairs(removed) do
+    gone[line] = (gone[line] or 0) + 1
+  end
+  local base_sections = live_sections(base)
+  local out, at = {}, {}
+  for i, line in ipairs(base) do
+    if (gone[line] or 0) > 0 then
+      gone[line] = gone[line] - 1
+      local section = base_sections[i] or "Backlog"
+      at[section] = at[section] or #out + 1
+    else
+      table.insert(out, line)
+    end
+  end
+  local sorted_sections, section_of = live_sections(sorted), {}
+  for i, line in ipairs(sorted) do
+    if sorted_sections[i] and not section_of[line] then
+      section_of[line] = sorted_sections[i]
+    end
+  end
+  local groups, order = {}, {}
+  for _, line in ipairs(added) do
+    local section = section_of[line] or "Backlog"
+    if not groups[section] then
+      groups[section] = {}
+      table.insert(order, section)
+    end
+    table.insert(groups[section], line)
+  end
+  -- from the bottom up, so a place stays where it was worked out
+  local places = {}
+  for _, section in ipairs(order) do
+    table.insert(places, { at = at[section] or open_end(out, section), lines = groups[section] })
+  end
+  table.sort(places, function(a, b)
+    return a.at > b.at
+  end)
+  for _, place in ipairs(places) do
+    for i, line in ipairs(place.lines) do
+      table.insert(out, place.at + i - 1, line)
+    end
+  end
+  return out
+end
+
 --- What the options edited with `[e]` in the sorter changed, from what `sort` printed (`options edited with [e] (<section>):
 --- N removed, M added`, then a `  removed: <task>` line for each task the edit dropped and a `  added:   <task>` line for each
 --- it wrote), folded into one part of a note: `[e]: 1 removed, 2 added | removed: a | added: b`. nil when the sort printed no
@@ -278,14 +415,8 @@ function M.edit_report(stdout)
   if n_removed + n_added == 0 then
     return nil
   end
-  local note = ("[e]: %d removed, %d added"):format(n_removed, n_added)
-  for _, text in ipairs(removed) do
-    note = note .. " | removed: " .. text
-  end
-  for _, text in ipairs(added) do
-    note = note .. " | added: " .. text
-  end
-  return note
+  local head, tail = report_text(n_removed, n_added, removed, added)
+  return head .. tail
 end
 
 local function sorted_note(stdout, label)
@@ -293,26 +424,53 @@ local function sorted_note(stdout, label)
   return one_line(label .. " sorted" .. (report and ("; " .. report) or ""))
 end
 
+--- What `keep_edits` merged, for a note, in two parts (`report_text`): `kept [e]: 1 removed, 1 added`, with `(N clash: check)`
+--- after the counts when the buffer and the sort changed the same lines, and ` | removed: a | added: b`. The first goes at the
+--- front of the note and the second at its end, so a cut at the screen width takes the task texts and never the warning. nil
+--- when nothing was merged.
+local function kept_note(kept)
+  if not kept then
+    return nil
+  end
+  local extra = kept.clashes > 0 and (" (%d clash: check)"):format(kept.clashes) or nil
+  local head, tail = report_text(#kept.removed, #kept.added, vim.tbl_map(task_text, kept.removed), vim.tbl_map(task_text, kept.added), extra)
+  return "kept " .. head, tail
+end
+
 --- The unsaved edits win over a sort that finished under them: the sorted file is loaded (that is what makes nvim take the
 --- file's new timestamp, so the next write asks nothing) and the buffer's own text is put back as edits, behind an undo break.
---- The cursor of every window on the buffer stays on its task.
-local function keep_edits(buf)
+--- The sort wrote more than an order when its `[e]` key was used (tasks dropped, reworded, added): `base`, the text the sort
+--- started from, says which, and those changes are merged into the buffer (`todonauta_merge`: three-way, the buffer's edits
+--- first when both touched the same lines) or they would come back or vanish. The cursor of every window on the buffer stays
+--- on its task. Returns nil, or what was merged: `{ removed = {..}, added = {..}, clashes = N }` (`clashes`: the places where
+--- the buffer and the sort changed the same lines).
+local function keep_edits(buf, base)
   local mine = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local cursors = {}
   for _, win in ipairs(vim.fn.win_findbuf(buf)) do
     cursors[win] = vim.api.nvim_win_get_cursor(win)
   end
+  local sorted
   vim.api.nvim_buf_call(buf, function()
     vim.cmd("silent edit!")
     -- an undo break, in this buffer (the current one is often another): `u` takes back the edits, not the reload too
     vim.o.undolevels = vim.o.undolevels
+    sorted = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   end)
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, mine)
+  local lines, kept = mine, nil
+  local removed, added = task_changes(base, sorted)
+  if #removed + #added > 0 then
+    local merged, clashes = merge.merge3(base, mine, without_order(base, removed, added, sorted))
+    lines, kept = merged, { removed = removed, added = added, clashes = clashes }
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   for win, pos in pairs(cursors) do
     if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
-      pcall(vim.api.nvim_win_set_cursor, win, pos)
+      local row = kept and merge.map_row(mine, lines, pos[1]) or pos[1]
+      pcall(vim.api.nvim_win_set_cursor, win, { row, pos[2] })
     end
   end
+  return kept
 end
 
 --- Rank the `sections` (`sections_to_sort`, not empty) in the background, and reload the buffer when it is done. `sort` ranks
@@ -325,8 +483,12 @@ local function sort_lists(buf, dir, sections)
   end
   -- Looked up here, not in the exit callback: that runs in a fast event context, where a first `require` could run module code
   -- that calls the API. `todo_merge` is optional: without it there is nothing to hold.
-  local has_merge, merge = pcall(require, "todo_merge")
-  local hold = has_merge and merge.hold or {}
+  local has_todo_merge, todo_merge = pcall(require, "todo_merge")
+  local hold = has_todo_merge and todo_merge.hold or {}
+  -- The text this sort starts from (the buffer is saved and equal to the file by now, also on a rerun): what tells, when it
+  -- ends, the tasks its `[e]` edit changed from the order it gave them. Per call, in the closure below: a rerun starts from the
+  -- buffer as the first one's end left it.
+  local base = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local started, handle = pcall(function()
     local sort
     sort = M.system(verb(args), { cwd = dir, text = true }, function(res)
@@ -352,14 +514,21 @@ local function sort_lists(buf, dir, sections)
           vim.notify(sorted_note(res.stdout, label), levels.INFO)
         elseif vim.bo[buf].modified then
           -- The edits win and the sort's order is dropped: the buffer is saved and the sort runs again on it. The comparisons
-          -- are cached, so it asks only about what the edits touched. What `[e]` changed is named, to redo.
-          local report = M.edit_report(res.stdout)
-          local kept = report and (" (" .. report .. " not kept: redo)") or ""
-          keep_edits(buf)
+          -- are cached, so it asks only about what the edits touched. What the sorter's `[e]` key changed is not dropped: the
+          -- tasks it dropped, reworded or added are merged into the buffer (`keep_edits`) and the note names them. The stdout
+          -- report is not read here: the file says it, and the second sort reports its own `[e]` edit when it ends. The note
+          -- is one line cut at the screen width: the counts and clashes (`lead`) first, the task texts (`tail`) last, the
+          -- explanation between, so a cut takes the texts and never a warning.
+          local lead, tail = kept_note(keep_edits(buf, base))
+          local about = lead and (lead .. "; ") or ""
+          tail = tail or ""
           local again = M.sections_to_sort(buf)
           if #again == 0 then
             vim.notify(
-              one_line(label .. " sorted, but the unsaved edits left fewer than two open tasks to rank: they are kept, nothing to sort again" .. kept),
+              one_line(
+                lead and (label .. ": " .. about .. "the unsaved edits left fewer than two open tasks to rank: nothing to sort again" .. tail)
+                  or (label .. " sorted, but the unsaved edits left fewer than two open tasks to rank: they are kept, nothing to sort again")
+              ),
               levels.INFO
             )
             return
@@ -368,11 +537,14 @@ local function sort_lists(buf, dir, sections)
             vim.cmd("silent update")
           end)
           if not saved then
-            vim.notify(one_line("TODO.md not saved, no second sort (edits kept): " .. tostring(err) .. kept), levels.WARN)
+            vim.notify(
+              one_line("TODO.md not saved, no second sort (edits kept" .. (lead and ("; " .. lead .. tail) or "") .. "): " .. tostring(err)),
+              levels.WARN
+            )
             return
           end
           vim.notify(
-            one_line(sections_label(again) .. ": edits made while it was sorted, sorting again (the comparisons are cached)" .. kept),
+            one_line(sections_label(again) .. ": " .. about .. "edits made while it was sorted, sorting again (the comparisons are cached)" .. tail),
             levels.INFO
           )
           sort_lists(buf, dir, again)
@@ -417,6 +589,12 @@ function M.today()
       one_line(("a sort of this list is already running (pid %d, not from this nvim): compare the tasks in its pane"):format(other)),
       levels.WARN
     )
+    return false
+  end
+  -- and one started outside nvim (a shell, Claude) holds only `tn`'s lock: asked before the buffer is saved or any step runs
+  local running = M.running_sort(dir)
+  if running then
+    vim.notify(one_line(",mtt did nothing: " .. running:gsub("^tn todo: ", "")), levels.WARN)
     return false
   end
 

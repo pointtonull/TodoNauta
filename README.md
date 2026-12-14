@@ -169,7 +169,6 @@ already have. In the order they come:
    undoes it and you save when you are happy, and the text of those tasks goes
    to Claude. The key stays outside the package: it calls a tool of its
    author's that TodoNauta does not ship, and no `tn` verb does this step.
-   `tn todo add` does refuse a task longer than 200 characters.
 4. **Explore.** A task whose text ends in a lone `+` after a space
    (`docs: SQL window functions +`) is not done: `tn todo start` tells the
    session to explore it, `tn todo add` each thing it finds as a task of its
@@ -177,9 +176,10 @@ already have. In the order they come:
    marks. Every `tn todo start` also asks whether the task is ready (one idea,
    small enough for one session, clear) and, if not, to split it, explore it or
    ask; the question is printed, never written to the list.
-5. **Rank.** `tn todo sort` puts the open tasks in order by having you compare
-   them two at a time in a browser tab. The ranking tool it calls is not
-   shipped with TodoNauta yet.
+5. **Rank.** `tn todo sort` puts the open tasks in order by running the program
+   that the `sorter` setting names (see Settings), which may ask you to compare
+   them two at a time. The program is yours to bring: with none set, `sort`
+   refuses and says how to set one.
 6. **Comb.** After `tn todo done`, the session is reminded to look through the
    rest of the list: finish what the same work also finished (and say how),
    mark a duplicate `moved`, drop only what is clearly obsolete and say why.
@@ -248,8 +248,8 @@ Upgrade with `uv tool upgrade todonauta`, and remove it with
 ### Neovim keys
 
 The package carries a small Neovim plugin: keys that mark the task under the
-cursor, move it and add a task next to it, `,mtx` to close one, for one, and
-`,mtt` to tidy the whole list. It is tested on Neovim 0.11 and needs nothing
+cursor, move it and add a task next to it (`,mtx` closes one), and `,mtt` tidies
+the whole list. It is tested on Neovim 0.11 and needs nothing
 else. Only `,mtt` starts a process, `tn todo`; the other keys edit the buffer.
 It lives in the package's `nvim/` folder, so put that folder on Neovim's
 `runtimepath` and call `setup`. The folder's path depends on how you installed,
@@ -290,14 +290,14 @@ The keys are buffer-local, in every Markdown buffer and not only in a
 | `,mtw` | marks it `[w]` (won't do) and sinks it |
 | `,mtb` | marks it `[b]` (blocked) |
 | `,mtX` | marks it `[x]` and sinks it, and leaves a new task in its place with the same labels and an empty headline, the cursor on it |
-| `,mtd` | moves it to the end of the open tasks of `# Current` |
+| `,mtd` | moves it to the end of the open tasks of `# Current`; in Visual mode, every task of the selection, in their order, as one change (one `u`) |
 | `,mtk`, `,mtj` | moves it to the top, to the bottom of its paragraph |
 | `,mtl` | moves it to the top of `# Backlog` |
 | `,mtn`, `,mtN` | adds an empty task after, before it, and starts typing in it |
 | `,mts`, `,mtS` | adds a task after, before it with the same labels: `api: errors: one shape` gives `api: errors: ` |
 | `,mtu`, `,mtU` | adds a task after, before it with the labels one level up: `api: ` |
 | `,mtc`, `,mtC` | adds a task after, before it one level down: `api: errors: one shape: ` |
-| `,mtg` | gathers the open tasks of its paragraph that hold the word under the cursor, where the first of them is |
+| `,mtg` | gathers the `[ ]` tasks of its paragraph that hold the word under the cursor, where the first of them is |
 | `,mtt` | tidies the list (see below) |
 
 A task of `# Backlog` that you mark moves into `# Current` first, as
@@ -309,7 +309,7 @@ capitals), is written to the file at once. The move that comes with a mark, the
 cut of an added task down to its labels, the new task of `,mtX` and `,mtg`
 change the buffer only: write them as you write any edit. Until you do, the file
 holds the copy of the task that `,mts`, `,mtu` or `,mtc` was made from. `,mtg`
-needs two open tasks with the word in its paragraph, and says so when it has
+needs two `[ ]` tasks with the word in its paragraph, and says so when it has
 fewer.
 
 `.` repeats a key when [vim-repeat](https://github.com/tpope/vim-repeat) is
@@ -319,24 +319,29 @@ installed; without it nothing repeats and nothing fails. Each key is also a
 In the form that `tn ask` opens, no key marks or adds a task: `,mtx` flips the
 option under the cursor instead.
 
-`,mtt` works on a file called `TODO.md` only. It saves the buffer and runs
+`,mtt` works on a file called `TODO.md` only. If a ranking of the list is
+already running (one started from a terminal, say, which holds the list's lock),
+it does nothing and names the process; `tn todo sort --check` asks the same. It
+saves the buffer and runs
 `tn todo` `import`, `delegate`, `archive`, `rotate` and `fmt` in the list's
 folder (step 2 of Planning the list), drops a task that appears twice in
 `# Current` or `# Backlog` (the first copy stays), reloads the buffer and says
 what it did in one line. Keys and pastes made while it waited are thrown away.
-Then, when `# Current` or `# Backlog` has two open tasks, it ranks the
-section with `tn todo sort` in the background, so Neovim stays usable while you
-compare tasks in the sorter's pane. With no `sorter` in `config.toml`, nothing
-is ranked and the note says how to set one. Edits you make while it ranks win:
-the ranked file is dropped, the buffer saved and the ranking run again, its
-comparisons cached. What the sorter's `[e]` key edited is not merged into those
-edits: the note names it, to redo.
+Then, for each of `# Current` and `# Backlog` that has two `[ ]` tasks, it ranks
+the section with `tn todo sort` in the background, so Neovim stays usable while
+you compare tasks in the sorter's pane. With no `sorter` in `config.toml`,
+nothing is ranked and the note says how to set one. Edits you make while it
+ranks win: the ranked file is dropped, the buffer saved and the ranking run
+again, its comparisons cached. What the sorter's `[e]` key edited (tasks dropped,
+reworded or added) is merged into those edits, and the note counts it; where you
+and `[e]` changed the same task, both versions stay and the note says to check.
 
 These are the keys the package has: the marks, the moves, the keys that add a
-task, `,mtg`, `,mtt` and the toggle. The other keys of the author's own setup
-stay outside it, because each calls a tool of its author's that TodoNauta does
-not ship: `,mtr` (step 3 of Planning the list) and the keys that open a session
-in a new tab. From a terminal, `tn todo claude` starts a session on a task.
+task, `,mtg`, `,mtt` and the toggle. Other keys of the author's own setup stay
+outside it, because each calls a tool of its author's that TodoNauta does not
+ship, such as `,mtr` (step 3 of Planning the list) and the keys that open a
+session in a new tab. From a terminal, `tn todo claude` starts a session on a
+task.
 
 ### Settings
 
@@ -358,7 +363,23 @@ rules_file = "~/todo-rules.md"
 # only if your shell paints the iTerm2 tab from that variable, and direnv or
 # autoenv ask before they run the new file.
 new_tab_color = true
+# the program that ranks tasks, for `tn todo sort` and the ranking that `,mtt`
+# runs (default: none, and `sort` refuses and says how to set one).
+# TodoNauta ships no sorter: it is a program of your own
+sorter = "~/bin/my-sorter"
 ```
+
+`tn todo sort` calls the sorter as
+
+```sh
+my-sorter -l tasks --limit SECONDS --top N --top-only --shards 4 -o OUT IN
+```
+
+where `IN` holds the open tasks of one section, a `- [ ] text` line each. The
+sorter writes them to `OUT`, best first: the first `N` in order, the rest in
+any order. It may ask you to compare tasks while it runs, and `tn todo sort`
+waits for it. `tn todo add --sorted` calls `my-sorter --record FILE` to keep
+the order of the tasks in `FILE`. `tn todo --help` has the details.
 
 A file `tn` cannot read, or a key it does not know, stops it with the file's
 name. A session still starts with the list's head: only the rules file goes
@@ -402,6 +423,8 @@ keep working, but these call `tn` by name and get the other program:
 
 - the shell function, which is itself named `tn`: leave it out, and the picker
   no longer moves your shell into the project;
+- the Neovim key `,mtt`, which runs `tn todo`: set `command` in `setup` (see
+  Neovim keys) to `{ "todonauta", "todo" }`;
 - `/todonauta:done`, `/todonauta:block` and `/todonauta:drop`, which run
   `tn todo` and `tn close`;
 - `tn ask --setup`, which switches on a form for Claude's questions: it

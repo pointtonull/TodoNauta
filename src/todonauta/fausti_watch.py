@@ -707,7 +707,9 @@ class Watcher:
         now = {}
         for tab_id, tab in tabs.items():
             ttys = []
-            for session in tab.sessions:
+            # all_sessions, not sessions: while a pane is maximized (a draft, a `tn ask` form) iTerm2 lists only that
+            # one in `sessions`, so the Claude pane read as no session and the focus missed its jump (docs/fausti-tab-after-answer.md)
+            for session in tab.all_sessions:
                 live.add(session.session_id)
                 ttys.append(await self.async_tty(session))
             now[tab_id] = tab_board(ttys, boards)

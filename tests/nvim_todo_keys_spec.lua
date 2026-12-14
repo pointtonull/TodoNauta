@@ -553,6 +553,146 @@ end
 
 -- ---- the pure functions that read a list ---------------------------------------------------------------------------------
 
+-- ---- Visual ,mtd: the selected tasks go to the bottom of Current, in their order ------------------------------------------------
+
+test("Visual ,mtd sends the selected Backlog tasks below the last open task of Current, in order, the cursor on the next one", function()
+  project(SHAPES.mixed)
+  press(11, "Vj,mtd") -- "- [ ] later one", "- [ ] later two"
+  eq(buf(), {
+    "# Current", "",
+    "- [-] doing", "- [ ] open one", "- [ ] open two", "- [ ] later one", "- [ ] later two", "- [f] dropped", "- [x] done",
+    "", "# Backlog", "",
+    "- [f] never",
+  })
+  eq(vim.api.nvim_get_current_line(), "- [f] never", "the line that followed the selection")
+  eq(vim.fn.mode(), "n", "Visual mode is left")
+  eq(spawned, {}, "no process")
+end)
+
+test("Visual ,mtd is one change: a single u takes every task back", function()
+  local _, file = project(SHAPES.mixed)
+  press(11, "Vj,mtd")
+  eq(vim.fn.readfile(file), SHAPES.mixed, "nothing was saved")
+  vim.cmd("normal! u")
+  eq(buf(), SHAPES.mixed)
+end)
+
+test("Visual ,mtd moves only the tasks of the selection: its blank lines and headings stay, and so do the finished tasks of Current", function()
+  project(SHAPES.mixed)
+  press(5, "V6j,mtd") -- from "- [ ] open two" down to "- [ ] later one": [f] dropped, [x] done, a blank line and # Backlog among them
+  eq(buf(), {
+    "# Current", "",
+    "- [-] doing", "- [ ] open one", "- [ ] open two", "- [ ] later one", "- [f] dropped", "- [x] done",
+    "", "# Backlog", "",
+    "- [ ] later two", "- [f] never",
+  })
+  eq(vim.api.nvim_get_current_line(), "- [ ] later two")
+end)
+
+test("Visual ,mtd puts a finished task of Backlog below the last task of Current, after the open ones that came with it", function()
+  project(SHAPES.mixed)
+  press(12, "Vj,mtd") -- "- [ ] later two", "- [f] never": the last lines of the file
+  eq(vim.list_slice(buf(), 3, 9), {
+    "- [-] doing", "- [ ] open one", "- [ ] open two", "- [ ] later two", "- [f] dropped", "- [x] done", "- [f] never",
+  })
+  eq(vim.api.nvim_get_current_line(), "- [f] never", "nothing followed the selection: the last task moved")
+end)
+
+test("Visual ,mtd takes the selected tasks of Current to the bottom too, as the Normal key does", function()
+  project(SHAPES.mixed)
+  press(3, "Vj,mtd") -- "- [-] doing", "- [ ] open one"
+  eq(vim.list_slice(buf(), 3, 8), { "- [ ] open two", "- [-] doing", "- [ ] open one", "- [f] dropped", "- [x] done", "" })
+  eq(vim.api.nvim_get_current_line(), "- [ ] open two", "the line that followed the selection")
+end)
+
+test("Visual ,mtd on tasks that are the last open ones of Current already changes nothing", function()
+  project(SHAPES.mixed)
+  local before = buf()
+  press(4, "Vj,mtd") -- "- [ ] open one", "- [ ] open two"
+  eq(buf(), before)
+  eq(vim.bo.modified, false)
+end)
+
+test("Visual ,mtd with no task in the selection says so and moves nothing", function()
+  project(SHAPES.mixed)
+  press(8, "Vj,mtd") -- the blank line and "# Backlog"
+  eq(buf(), SHAPES.mixed)
+  eq(notes, { { msg = "no task of the list in the selection", level = vim.log.levels.INFO } })
+end)
+
+test("Visual ,mtd leaves the tasks of a dated snapshot where they are", function()
+  project(SHAPES.snapshots)
+  press(9, "V4j,mtd") -- "- [ ] later", the blank line, the snapshot heading, its blank line, "- [x] old one"
+  eq(vim.list_slice(buf(), 3, 6), { "- [-] now", "- [ ] next", "- [ ] later", "- [x] done" })
+  eq(vim.list_slice(buf(), 11, 15), { "# Tue 24 Nov 2026 23:08:37 GMT", "", "- [x] old one", "- [ ] stale copy" }, "the snapshot is untouched")
+end)
+
+test("Visual ,mtd in a file with no `# Current` heading warns and moves nothing", function()
+  project({ "# Notes", "", "- [ ] one", "- [ ] two" }, "notes.md")
+  press(3, "Vj,mtd")
+  eq(buf(), { "# Notes", "", "- [ ] one", "- [ ] two" })
+  eq(notes, { { msg = "no `# Current` heading in this file", level = vim.log.levels.WARN } })
+end)
+
+test("Visual ,mtd puts the blank line above # Backlog back, as the Normal key does, and the cursor follows the line that followed", function()
+  project({ "# Current", "- [ ] a", "# Backlog", "", "- [ ] b", "- [ ] c", "- [ ] d" })
+  press(5, "Vj,mtd") -- b and c into a Current that touches # Backlog
+  eq(buf(), { "# Current", "- [ ] a", "- [ ] b", "- [ ] c", "", "# Backlog", "", "- [ ] d" })
+  eq(vim.api.nvim_get_current_line(), "- [ ] d")
+end)
+
+test("Visual ,mtd into an empty Current puts the tasks under its blank line", function()
+  project(SHAPES.empty)
+  vim.api.nvim_buf_set_lines(0, 3, 3, false, { "", "- [ ] one", "- [ ] two" })
+  press(5, "Vj,mtd")
+  eq(buf(), { "# Current", "", "- [ ] one", "- [ ] two", "", "# Backlog", "" })
+end)
+
+test("Visual ,mtd selected from the bottom up (or by characters, or by block) takes the same lines", function()
+  for _, select in ipairs({ "Vk", "vk", vim.keycode("<C-v>") .. "k" }) do
+    project(SHAPES.mixed)
+    vim.fn.cursor(12, 1)
+    vim.cmd("normal " .. select .. ",mtd") -- lines 11 and 12, "later one" and "later two"
+    eq(vim.list_slice(buf(), 6, 7), { "- [ ] later one", "- [ ] later two" }, vim.inspect(select))
+  end
+end)
+
+test("Visual ,mtd in a response form refuses and moves nothing", function()
+  local form = { "# Questions", "", "## 1. Which? (any)", "", "- [ ] a", "- [ ] b", "", "# Current", "", "- [ ] c" }
+  project(form, "form.md")
+  press(5, "Vj,mtd")
+  eq(buf(), form)
+  assert(notes[1] and notes[1].msg:find("a response form", 1, true), vim.inspect(notes))
+end)
+
+test("Visual ,mtd sets no repeat, so `.` replays nothing of it", function()
+  project(SHAPES.mixed)
+  vim.g.repeat_seq = "before"
+  press(11, "Vj,mtd")
+  eq(vim.g.repeat_seq, "before")
+end)
+
+test("send_to_current", function()
+  local send = keys.send_to_current
+  local list = { "# Current", "", "- [ ] a", "- [x] z", "", "# Backlog", "", "- [ ] b", "- [ ] c", "- [ ] d" }
+  local out, cursor, n = send(list, 8, 9)
+  eq(out, { "# Current", "", "- [ ] a", "- [ ] b", "- [ ] c", "- [x] z", "", "# Backlog", "", "- [ ] d" })
+  eq({ cursor, n }, { 10, 2 })
+  out, cursor, n = send(list, 9, 10)
+  eq(out, { "# Current", "", "- [ ] a", "- [ ] c", "- [ ] d", "- [x] z", "", "# Backlog", "", "- [ ] b" })
+  eq({ cursor, n }, { 5, 2 }, "nothing followed the selection: the cursor goes to the last task moved")
+  out, cursor, n = send(list, 5, 7)
+  eq({ out, n }, { list, 0 }, "no task in it: the same lines")
+  eq(send({ "# Backlog", "- [ ] b" }, 2, 2), nil, "no # Current")
+  out = send(list, 3, 3)
+  eq(out, list, "the last open task of Current already")
+  -- a finished task of Backlog goes below Current's last task, after the open ones; one of Current stays
+  local mixed = { "# Current", "", "- [ ] a", "- [x] z", "", "# Backlog", "", "- [x] w", "- [ ] b", "- [f] f" }
+  out, cursor, n = send(mixed, 4, 10)
+  eq(out, { "# Current", "", "- [ ] a", "- [ ] b", "- [x] z", "- [x] w", "- [f] f", "", "# Backlog", "" })
+  eq({ cursor, n }, { 7, 3 }, "z stays: three tasks of Backlog moved, nothing followed, the last one moved")
+end)
+
 test("current_unspaced_end", function()
   local unspaced = keys.current_unspaced_end
   eq(unspaced({ "# Current", "", "- [ ] a", "# Backlog" }), 3)
@@ -1307,14 +1447,61 @@ test("the new task is made from any task, a done one included, and the one it ca
   eq(buf(), { "# Current", "", "- [x] A: B: done", "- [ ] A: B: ", "- [-] A: doing", "- [ ] A: doing: ", "" })
 end)
 
-test("a new task is saved empty in the file, the cursor at the end of its line", function()
+test("a new task is saved cut to its labels, the cursor at the end of its line", function()
   local _, file = project(SHAPES.labels)
   press(3, ",mts")
-  eq(vim.fn.readfile(file)[4], "- [ ] A: B: C: text", "the copy was saved as the mark wrote it")
+  eq(vim.fn.readfile(file)[4], "- [ ] A: B: C: ", "the label path is on disk, not a whole copy of the task")
   eq(buf()[4], "- [ ] A: B: C: ", "the buffer holds the label path")
+  eq(vim.bo.modified, false, "the buffer is what the file holds")
   eq(vim.api.nvim_win_get_cursor(0), { 4, #"- [ ] A: B: C: " - 1 }, "on the last character")
   press(3, ",mtn")
   eq(vim.fn.readfile(file)[4], "- [ ] ", "the empty task is on disk")
+end)
+
+test("a new task made from another one is saved once, cut: no copy of the original text is ever on disk", function()
+  local _, file = project(SHAPES.labels)
+  local saved = {}
+  local group = vim.api.nvim_create_augroup("TodonautaKeysSpecSavedCopies", { clear = true })
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = group,
+    callback = function()
+      saved[#saved + 1] = vim.fn.readfile(file)
+    end,
+  })
+  press(3, ",mtc")
+  vim.api.nvim_del_augroup_by_id(group)
+  eq(#saved, 1, "one write")
+  eq(saved[1][4], "- [ ] A: B: C: text: ", "and it holds the child's labels")
+  eq(vim.tbl_count(vim.tbl_filter(function(line)
+    return line == "- [ ] A: B: C: text"
+  end, saved[1])), 1, "the task it came from is there once")
+end)
+
+test("u after a new task from another one takes the new line away in one step, not the cut too", function()
+  local _, file = project(SHAPES.labels)
+  local before = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  press(3, ",mts")
+  eq(#buf(), #before + 1)
+  press(4, "u")
+  eq(buf(), before, "one u: the line is gone, not left as the copy it was before the cut")
+  -- like any key that saves and an undo after it: the file holds what the key saved until the next save
+  eq(vim.fn.readfile(file)[4], "- [ ] A: B: C: ")
+  eq(vim.bo.modified, true)
+  press(3, "\18") -- CTRL-R
+  eq(buf()[4], "- [ ] A: B: C: ", "redo brings the cut line back, not the copy")
+  eq(vim.bo.modified, false, "and the buffer is the file again")
+end)
+
+test("a new task whose save a guard aborts keeps its cut labels in the buffer and says it is not saved", function()
+  local _, file = project(SHAPES.labels)
+  local before = vim.fn.readfile(file)
+  vim.cmd("augroup TodonautaKeysSpecFailingSave | autocmd! | autocmd BufWritePre <buffer> throw 'disk full' | augroup END")
+  press(3, ",mts")
+  vim.cmd("augroup TodonautaKeysSpecFailingSave | autocmd! | augroup END")
+  eq(buf()[4], "- [ ] A: B: C: ")
+  eq(vim.bo.modified, true)
+  eq(vim.fn.readfile(file), before, "the file was not written")
+  assert(notes[1] and notes[1].msg:find("new task, not saved", 1, true), vim.inspect(notes))
 end)
 
 test("the new-task keys make a new task whatever the prefix, and map nothing under the default one", function()

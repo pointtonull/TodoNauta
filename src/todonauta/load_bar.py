@@ -17,8 +17,14 @@ once the component is in the profile's layout (`layout_entry()`).
 - **The blink:** the idle cells (`○`) show for `BLINK` seconds, then are as long hidden (`HIDDEN`, as wide in the bar's
   Menlo, so nothing moves); iTerm2 has no blink of its own for a status bar. The frame is read off one clock, so every
   bar blinks in step, and a bar is called twice a frame, so a late call never skips one.
-- **The click:** a click on the item opens a popover (`async_open_popover`, a page of HTML) that lists the running sessions
-  by status, longest in it first, each with its project folder and how long it has been in that status (`popover_html`).
+- **The click (off since 2026-12-13, `CLICK_POPOVER`):** iTerm2 3.7.10beta3 dies on a popover request for a pane whose
+  view has no window, and its master does not check (ADR-061's amendment of 2026-12-13), so no click handler is
+  registered until iTerm2 guards it: nothing of ours can ask iTerm2 for a popover. With the constant on, a click on the
+  item opens a popover (`async_open_popover`, a page of HTML) that lists the running sessions by status, longest in it
+  first, each with its project folder and how long it has been in that status (`popover_html`), but only when the
+  clicked session is in its window's selected tab (`selected_tab`, read from a refreshed app right before the request;
+  any doubt is a no). That narrows the race and does not close it: the tab can change after the check. Each click is
+  logged, asked for or not and why, before the request goes out.
   It is read-only and holds no app handle: the click RPC (`__todonauta_load__on_click`) reads the session files afresh
   and answers one page, so it changes nothing in the saved layout entry (the entry is built from the registration
   request, which does not carry `onclick`). The bar's text is plain: iTerm2 3.7.9 draws the tags of a `Format.HTML`
@@ -53,6 +59,7 @@ PARKED = "shell"  # a session file's status for an idle session that left a comm
 FILLED, EMPTY, BACKGROUND = "●", "○", "◉"  # a working session; an idle one (it blinks); one idle with a job running
 HIDDEN = " "  # an idle cell in the blink's hidden frame: as wide as ○ in Menlo (all three are 1233 units in Menlo Bold)
 CELLS = 12  # the most cells the bar takes: one a session up to here, scaled past it
+CLICK_POPOVER = False  # register the click handler: off while iTerm2 shows a popover for a view with no window (ADR-061)
 
 # The popover's sections, in order: a file's status, the bar's cell for it and the title. `waiting` and `idle` are both
 # `○` in the bar (the user's move); the popover tells them apart.
@@ -248,16 +255,45 @@ def layout_entry(knobs=None) -> dict:
                                                       REGISTRATION_KEY: base64.b64encode(data).decode("ascii")}}
 
 
+def selected_tab(app, session_id: str) -> tuple[bool, str]:
+    """(asked_for_it_is_safe, why): whether the session `session_id` is in the selected tab of its window, as `app`
+    (an iterm2 App, as fresh as the caller made it) has it, and in words why or why not, for the log.
+
+    iTerm2 3.7.10beta3 raises, and dies, on a popover request for a pane whose view has no window, and a pane in a tab
+    that is not its window's selected one has none (ADR-061's amendment of 2026-12-13). Any doubt about where the
+    session is (not found, buried, in no tab or window, the window with no selected tab) is a no."""
+    session = app.get_session_by_id(session_id, include_buried=False)
+    if session is None:
+        return False, "no such session, or it is buried"
+    tab = session.tab
+    if tab is None:
+        return False, "the session is in no tab"
+    window = app.get_window_for_tab(tab.tab_id)
+    if window is None:
+        return False, f"its tab {tab.tab_id} is in no window"
+    current = window.current_tab
+    if current is None:
+        return False, f"its window {window.window_id} has no selected tab"
+    if current.tab_id != tab.tab_id:
+        return False, f"its tab {tab.tab_id} is not the selected one of window {window.window_id} ({current.tab_id})"
+    return True, f"its tab {tab.tab_id} is the selected one of window {window.window_id}"
+
+
 async def async_register(connection, log=print, meter=None, clock=time.monotonic, live=live_sessions,
-                         wall=time.time) -> None:
+                         wall=time.time, get_app=None) -> None:
     """Register the component on `connection`. The registration ends with the connection, so a watcher registers
     again on each one it opens. A read that fails shows `Load ?` and is logged once while it fails the same way.
-    `meter` is anything with a `value()` like Meter's (a new Meter by default); `clock` sets the blink's frame. A click
-    opens a popover under the item with the running sessions (`popover_html`), read when it opens, from `live()` and
-    `wall()` (the time of day); a click that fails is logged."""
+    `meter` is anything with a `value()` like Meter's (a new Meter by default); `clock` sets the blink's frame. With
+    `CLICK_POPOVER` on, a click opens a popover under the item with the running sessions (`popover_html`), read when it
+    opens, from `live()` and `wall()` (the time of day), but only if the clicked session is in its window's selected
+    tab (`selected_tab`, on the app `get_app(connection)` returns: `iterm2.async_get_app` by default, which refreshes
+    the app's tabs and focus first). Every click is logged, the popover asked for or not and why, before the request is
+    sent, since iTerm2 can die in it and then nothing could say a click came. A click that fails is logged. With
+    `CLICK_POPOVER` off (the default) no click handler is registered."""
     import iterm2
 
     meter = meter or Meter()
+    get_app = get_app or iterm2.async_get_app
     failed = []
     bar = component()
 
@@ -277,9 +313,13 @@ async def async_register(connection, log=print, meter=None, clock=time.monotonic
     async def on_click(session_id):
         try:
             sessions = live()
-            await bar.async_open_popover(session_id, popover_html(sessions, wall()),
-                                         iterm2.Size(POPOVER_WIDTH, popover_height(sessions)))
+            page, size = popover_html(sessions, wall()), iterm2.Size(POPOVER_WIDTH, popover_height(sessions))
+            selected, why = selected_tab(await get_app(connection), session_id)  # last before the request: no work between
+            log(f"load: click on {session_id}: {'popover asked for' if selected else 'no popover'}, {why}")
+            if selected:
+                await bar.async_open_popover(session_id, page, size)
         except Exception as error:  # iTerm2 only notes a failed click in its script history: say it here
             log(f"load: the click on {session_id} failed: {type(error).__name__}: {error}")
 
-    await bar.async_register(connection, iterm2.StatusBarRPC(claude_load_status_bar), onclick=on_click)
+    await bar.async_register(connection, iterm2.StatusBarRPC(claude_load_status_bar),
+                             onclick=on_click if CLICK_POPOVER else None)

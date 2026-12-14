@@ -36,7 +36,7 @@ named by --dry-run:
   - a label with "!" (`Aurelian!!: x`): the "!" count is the priority the sorter
     ranks by, so the line moves whole, label included, instead of losing it.
 
-Safe to run twice: a task already open in the project (same text) is only removed
+Safe to run twice: a task already open, started or blocked in the project (same text) is only removed
 from the personal list, and queueing the same task again replaces its inbox file, so
 undoing the edit in nvim and running again adds no copy. A task whose `s.todo add
 --inbox` fails stays in the list and is named on stderr. Exit 1 and nothing on stdout
@@ -127,7 +127,7 @@ PROJECT_ROOTS = [settings(HOME)["projects_dir"]]  # a list: scan_projects takes 
 
 HEADING_RE = re.compile(r"^# (.+?)\s*$")
 OPEN_RE = re.compile(r"^- \[ \] (.*?)\s*$")
-OPEN_OR_STARTED_RE = re.compile(r"^- \[[ -]\] (.*?)\s*$")
+UNFINISHED_RE = re.compile(r"^- \[[ \-b]\] (.*?)\s*$")  # [ ] open, [-] started, [b] blocked: work still to do, so a copy there is a repeat
 LABEL_RE = re.compile(r"^(?P<label>[^:]+?)(?P<bangs>!*): (?P<body>\S.*)$")
 
 
@@ -250,7 +250,7 @@ def classify(lines, projects, clashes=None):
 
 
 def open_texts(folder):
-    """Texts of the open ([ ] or [-]) top-level tasks in the project's TODO.md; none when it has no list yet.
+    """Texts of the unfinished ([ ], [-] or [b]) top-level tasks in the project's TODO.md; none when it has no list yet.
 
     The list is read with `todo.read_lines`, as every `tn todo` verb reads it: split at \\n only, and a file that is not UTF-8 a
     NotUTF8 naming the line. Raises OSError or ValueError (NotUTF8 is one) when the list cannot be read: `delegate` keeps that
@@ -262,7 +262,7 @@ def open_texts(folder):
     if not has_list(folder):
         return texts
     for line in read_lines(folder / FILENAME):
-        match = OPEN_OR_STARTED_RE.match(line)
+        match = UNFINISHED_RE.match(line)
         if match:
             texts.add(match.group(1))
     return texts

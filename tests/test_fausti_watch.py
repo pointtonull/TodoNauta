@@ -512,8 +512,21 @@ class FakeTab:
     def __init__(self, tab_id, *ttys):
         self.tab_id = tab_id
         self.sessions: list = [FakeSession(f"{tab_id}.{i}", tty) for i, tty in enumerate(ttys)]
+        self.minimized_sessions: list = []  # what iTerm2 hides from `sessions` while another pane is maximized
         self.activations: list = []
         self.fail = None
+
+    @property
+    def all_sessions(self):
+        return self.sessions + self.minimized_sessions
+
+    def maximize(self, session):
+        """iTerm2's "Maximize Active Pane": only `session` is listed in `sessions`, the others are minimized."""
+        self.minimized_sessions = [s for s in self.all_sessions if s is not session]
+        self.sessions = [session]
+
+    def restore(self):
+        self.sessions, self.minimized_sessions = self.all_sessions, []
 
     async def async_activate(self, **kwargs):
         if self.fail:
@@ -1318,6 +1331,75 @@ def test_manual_never_selects_the_leftmost_board(tmp_path, played):
     assert ids(played) == ["A", "B", "D", "C"]
     assert activated(played) == {}
     assert logged == ["w1: C to working: A B D C"]
+
+
+# ---- a maximized pane: iTerm2 lists only it in `tab.sessions` (docs/fausti-tab-after-answer.md) -----------------------
+
+
+def with_maximized_draft(window, tab_id="C"):
+    """`tab_id` gets a second pane with no Claude on its tty (a draft, a `tn ask` form), maximized: the Claude pane is
+    minimized. Returns the draft pane."""
+    target = next(t for t in window.tabs if t.tab_id == tab_id)
+    draft = FakeSession(f"{tab_id}.draft", "/dev/ttys098")
+    target.sessions.append(draft)
+    target.maximize(draft)
+    return draft
+
+
+def test_the_focused_tab_whose_claude_pane_is_hidden_by_a_maximized_one_still_has_its_board(tmp_path, played):
+    with_maximized_draft(played)
+    the_watcher, logged = watcher(tmp_path, FakeApp(played))
+    run(the_watcher)
+    assert the_watcher.seen["w1"]["C"] == board("idle", 13).rank, "read through all_sessions: not `None`, no shell"
+    assert logged == [] and played.tabs[2].sessions[0].reads == 1 and played.tabs[2].minimized_sessions[0].reads == 1
+
+
+def test_the_focus_jumps_when_the_session_starts_working_in_the_pass_its_hidden_pane_comes_back(tmp_path, played):
+    """The incident of 2026-12-11: a draft closes, a notification wakes the session: no pass saw the pane back and the
+    session not busy. The pane is hidden for the passes before; it returns with the status in one pass."""
+    draft = with_maximized_draft(played)
+    the_watcher, logged = watcher(tmp_path, FakeApp(played))
+    run(the_watcher)
+    run(the_watcher)
+    played.tabs[2].sessions.remove(draft)  # the draft pane closes: iTerm2 restores the Claude pane
+    played.tabs[2].restore()
+    write_session(tmp_path, 13, "busy", 50)
+    run(the_watcher)
+    assert ids(played) == ["A", "B", "D", "C"]
+    assert activated(played) == {"A": [{"order_window_front": False}]}
+    assert logged == ["w1: C to working: A B D C", "w1: auto: focus to A, the leftmost board, C started working"]
+
+
+def test_the_focus_jumps_when_the_session_starts_working_behind_a_maximized_pane(tmp_path, played):
+    with_maximized_draft(played)
+    the_watcher, logged = watcher(tmp_path, FakeApp(played))
+    run(the_watcher)
+    write_session(tmp_path, 13, "busy", 50)
+    run(the_watcher)
+    assert ids(played) == ["A", "B", "D", "C"]
+    assert logged == ["w1: C to working: A B D C", "w1: auto: focus to A, the leftmost board, C started working"]
+
+
+def test_a_user_reading_a_maximized_pane_is_not_taken_away_for_being_idle(tmp_path, played):
+    """With the Claude pane hidden the tab read as a shell, so 30 s of no key or click ended in `resting`: the idle
+    time is not even read now (`Idle()` fails the test when it is)."""
+    with_maximized_draft(played)
+    clock = Clock(100.0)
+    the_watcher, logged = watcher(tmp_path, FakeApp(played), clock=clock)
+    run(the_watcher)
+    passes(the_watcher, clock, SHELL_GRACE_MS / 1000)
+    passes(the_watcher, clock, 40.0)
+    assert activated(played) == {} and logged == []
+
+
+def test_a_tab_whose_only_panes_hold_no_claude_is_still_a_shell_with_one_maximized(tmp_path, played):
+    """The change reads the hidden panes too, so a tab with no Claude anywhere stays one that has no session."""
+    shell = FakeTab("S", "/dev/ttys097", "/dev/ttys099")
+    shell.maximize(shell.sessions[1])
+    played.tabs.append(shell)
+    the_watcher, _ = watcher(tmp_path, FakeApp(played))
+    run(the_watcher)
+    assert the_watcher.seen["w1"]["S"] is None
 
 
 def test_a_reply_to_a_turn_that_ended_under_the_focus_selects_the_leftmost_board(tmp_path, auto):
@@ -3011,7 +3093,7 @@ def test_every_call_the_fakes_stand_for_exists_in_iterm2():
     assert "if App.instance is None" in inspect.getsource(iterm2.async_get_app)
     for cls, names in ((iterm2.App, ("terminal_windows",)),
                        (iterm2.Window, ("window_id", "tabs", "current_tab")),
-                       (iterm2.Tab, ("tab_id", "sessions")),
+                       (iterm2.Tab, ("tab_id", "sessions", "all_sessions", "minimized_sessions")),
                        (iterm2.Session, ("session_id",))):
         for name in names:
             assert isinstance(getattr(cls, name), property), f"{cls.__name__}.{name}"

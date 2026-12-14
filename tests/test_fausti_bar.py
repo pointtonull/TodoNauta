@@ -145,6 +145,17 @@ class Pane:
 class Tab:
     def __init__(self, *session_ids):
         self.sessions = [Pane(sid) for sid in session_ids]
+        self.minimized_sessions = []  # what iTerm2 hides from `sessions` while another pane is maximized
+
+    @property
+    def all_sessions(self):
+        return self.sessions + self.minimized_sessions
+
+    def maximize(self, session_id):
+        """iTerm2's "Maximize Active Pane": only that pane is listed in `sessions`, the others are minimized."""
+        panes = self.all_sessions
+        self.minimized_sessions = [p for p in panes if p.session_id != session_id]
+        self.sessions = [p for p in panes if p.session_id == session_id]
 
 
 class Win:
@@ -314,6 +325,20 @@ def test_closed_panes_are_forgotten(scene):
     w1.tabs = w1.tabs[:1]
     paint(painter, (w1, "manual"))
     assert set(painter.panes) == {"a"}
+
+
+def test_a_pane_minimized_by_a_maximized_one_is_kept_and_not_painted_again(scene):
+    """iTerm2 leaves a minimized pane out of `tab.sessions` (docs/fausti-tab-after-answer.md): it was forgotten and
+    read and painted again when the maximized pane closed."""
+    profiles, painter, w1, w2, _ = scene
+    paint(painter, (w1, "auto"), (w2, "off"))
+    reads, writes = list(profiles.reads), list(profiles.writes)
+    w1.tabs[1].maximize("b2")  # b1 is minimized
+    paint(painter, (w1, "auto"), (w2, "off"))
+    assert set(painter.panes) == {"a", "b1", "b2", "c"}
+    w1.tabs[1].sessions, w1.tabs[1].minimized_sessions = w1.tabs[1].all_sessions, []  # restored
+    paint(painter, (w1, "auto"), (w2, "off"))
+    assert (profiles.reads, profiles.writes) == (reads, writes)
 
 
 # ---- a click, on fakes of the iTerm2 objects --------------------------------------------------------------------
@@ -497,18 +522,19 @@ def test_importing_the_module_does_not_load_iterm2():
 
 def test_every_call_the_fakes_stand_for_exists_in_iterm2():
     iterm2 = pytest.importorskip("iterm2")
-    import iterm2.rpc
+    rpc = pytest.importorskip("iterm2.rpc")
     from iterm2 import api_pb2
 
     for cls, names in ((iterm2.App, ("get_session_by_id", "get_window_and_tab_for_session")),
                        (iterm2.Window, ("async_get_variable", "async_set_variable")),
                        (iterm2.PartialProfile, ("async_query",)),
-                       (iterm2.rpc, ("async_get_profile", "async_set_profile_property"))):
+                       (rpc, ("async_get_profile", "async_set_profile_property"))):
         for name in names:
             assert callable(getattr(cls, name)), f"{cls.__name__}.{name}"
     assert isinstance(iterm2.Window.window_id, property)
     for cls in (iterm2.Window, iterm2.Tab):
-        assert isinstance(getattr(cls, "tabs" if cls is iterm2.Window else "sessions"), property)
+        assert isinstance(getattr(cls, "tabs" if cls is iterm2.Window else "all_sessions"), property)
+    assert isinstance(iterm2.Tab.minimized_sessions, property)
     assert isinstance(iterm2.PartialProfile.guid, property) and isinstance(iterm2.PartialProfile.all_properties, property)
     assert {field.name for field in api_pb2.ProfileProperty.DESCRIPTOR.fields} == {"key", "json_value"}
     for response in (api_pb2.GetProfilePropertyResponse, api_pb2.SetProfilePropertyResponse):

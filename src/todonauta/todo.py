@@ -150,7 +150,8 @@ selector may instead be a unique, case-insensitive piece of the task text.
                                A section with another heading inside stays as it
                                is. One-off for lists whose headings had a time;
                                `archive` keeps a day in one section by itself
-  s.todo sort [SECTION]        fmt, then the [ ] tasks ranked by the sorter:
+  s.todo sort [--check] [SECTION]
+                               fmt, then the [ ] tasks ranked by the sorter:
                                the command `sorter` names in config.toml (with
                                none, sort refuses). It runs as `SORTER -l
                                tasks --limit SECONDS --top N --top-only
@@ -173,7 +174,9 @@ selector may instead be a unique, case-insensitive piece of the task text.
                                that is not `- [ ] text`, is refused. One sort
                                of a list at a time: a second one refuses
                                before it writes anything, naming the first
-                               one's pid
+                               one's pid. --check ranks and writes nothing: it
+                               only asks whether another sort holds the lock
+                               (exit 1 naming its pid, as the refusal does)
   s.todo title                 the session title the hook would set
   s.todo session [--dir D] TEXT  JSON {"id","pid","tty"} of the Claude session
                                to reopen for the task TEXT (exact text) in D
@@ -1705,12 +1708,13 @@ def lock_holder(fd):
 
 
 @contextlib.contextmanager
-def sort_lock(path):
+def sort_lock(path, probe=False):
     """Hold the lock of the one `sort` running on this list, or refuse when another sort holds it.
 
     A sort waits for the user for minutes and writes only if the list did not change meanwhile, so a second sort of the
     same list (another terminal, `,mtt` in another nvim) would spoil the first one's write and open a second pane. The
-    system drops the lock when the process ends, however it ends.
+    system drops the lock when the process ends, however it ends. With `probe` the lock is taken to see whether it is
+    free and the pid file is left as it was: `sort --check`, which the work that rewrites the list under a sort asks first.
     """
     fd = open_lock(SORT_LOCKS, path, "sort")
     try:
@@ -1720,8 +1724,9 @@ def sort_lock(path):
             raise TodoError(f"another sort of {path} is running{lock_holder(fd)}; nothing was written (wait for it, or stop it)") from None
         except OSError as err:  # a file system with no flock
             raise TodoError(f"cannot take the sort lock ({err}); nothing was written") from None
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode())
+        if not probe:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode())
         yield
     finally:
         os.close(fd)  # the lock goes with the descriptor; a child (`subprocess.run`) never inherits it
@@ -1778,14 +1783,46 @@ def write_lock(path):
 # -------------------------------------------------------------------- IO
 
 
+def worktree_of(directory):
+    """(top of the linked git worktree holding `directory`, top of its main checkout), or None when it is in neither.
+
+    Read from the files git leaves, with no `git` process: this runs on every hook. A linked worktree's `.git` is a
+    file, `gitdir: <main>/.git/worktrees/<name>`, and that folder's `commondir` names the main `.git` (a submodule's
+    `.git` file has none, so it is no worktree). A bare main repository has no checkout to name.
+    """
+    for top in (directory, *directory.parents):
+        dot_git = top / ".git"
+        if dot_git.is_dir():
+            return None  # a main checkout (or a clone): its own list
+        if not dot_git.is_file():
+            continue
+        try:
+            line = dot_git.read_text(encoding="utf-8").splitlines()[0]
+            gitdir = (top / line.removeprefix("gitdir:").strip()).resolve()  # relative to the worktree when git wrote it so
+            common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+        except (OSError, IndexError, UnicodeDecodeError):
+            return None
+        return (top, common.parent) if line.startswith("gitdir:") and common.name == ".git" else None
+    return None
+
+
 def find_todo(start):
-    """Nearest TODO.md from `start` upward; HOME and / are never projects."""
+    """Nearest TODO.md from `start` upward; HOME and / are never projects.
+
+    From a linked git worktree it is the main checkout's copy, at the same place: TODO.md is tracked, so each
+    worktree has a copy, and a `start` or `done` run there marked that copy and left the main list as it was (ADR-034).
+    """
     here = Path(start).resolve()
     for directory in (here, *here.parents):
         if directory == HOME or directory == directory.parent:
             break
         candidate = directory / FILENAME
         if candidate.is_file():
+            found = worktree_of(directory)
+            if found:
+                main = found[1] / candidate.relative_to(found[0])
+                if main.is_file():
+                    return main
             return candidate
     return None
 
@@ -2579,6 +2616,10 @@ def cmd_rotate(args):
 
 def cmd_sort(args):
     path = todo_path()
+    if args.check:  # no sorter needed: it asks only whether the lock is free, and refuses like a second sort would
+        with sort_lock(path, probe=True):
+            print(f"no sort of {path} is running")
+        return
     need_sorter()  # before anything is written: with no sorter `sort` does nothing, the inbox import included
     with sort_lock(path):  # before the first write: a second sort of this list refuses, naming the first one's pid
         sort_list(args, path)
@@ -2941,9 +2982,13 @@ def read_sightings():
 def write_sightings(data):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     path = STATE_DIR / SIGHTINGS
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # one per process: SessionStart sweeps run in parallel and shared one name
+    try:
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # a full disk or a kill must not leave `orphans.json.<pid>.tmp` in the state folder
+        raise
 
 
 def sessions_without_task(running, folder):
@@ -3466,6 +3511,7 @@ def build_parser():
     p = verb("sort", "fmt, then rank the open tasks with the sorter that `sorter` in config.toml names (it may ask you to compare pairs)")
     p.add_argument("section", nargs="?", metavar="SECTION", help="only this section, e.g. Current")
     p.add_argument("--limit", type=int, default=SORT_LIMIT, metavar="SECONDS", help=f"how long to compare per section (default: {SORT_LIMIT})")
+    p.add_argument("--check", action="store_true", help="rank and write nothing: only say whether another sort of this list is running (exit 1 if so)")
     verb("title", "print the session title the hook would set: this Claude session's task, else the only task in progress")
     p = verb("session", 'print the Claude session to reopen for a task as JSON, {"id", "pid", "tty"} (pid and tty when it runs), or nothing')
     p.add_argument("--dir", default=".", help="the folder the session was started in (default: here)")

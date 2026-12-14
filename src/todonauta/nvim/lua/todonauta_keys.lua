@@ -1,5 +1,6 @@
 -- The keys that mark a task and move it in a `TODO.md` (ADR-068): `-` doing, `<space>` new, `x` done, `f` dropped, `w` won't
--- do, `b` blocked, `X` done and a new sibling, `d` `k` `j` `l` to move, and `<Space><Space>` to toggle done.
+-- do, `b` blocked, `X` done and a new sibling, `d` `k` `j` `l` to move (`d` also on a Visual selection: its tasks go to
+-- Current), and `<Space><Space>` to toggle done.
 --
 --   require("todonauta_keys").setup({ prefix = ",mt" })
 --
@@ -93,6 +94,59 @@ function M.current_unspaced_end(lines)
   return nil
 end
 
+--- What the list becomes when the tasks of lines `first` to `last` are sent to `# Current`, placed as the marking keys place
+--- them (ADR-062): an open task ([ ] [-] [b]) goes below the last open task of Current, as `<prefix>d` takes it (one of Current
+--- too), a finished one ([x] [f] [m] [w]) of Backlog below the last task of Current, with the finished ones (one of Current is
+--- there already and stays). The tasks keep their order and every other line stays where it is: the blank lines, headings and
+--- prose of the selection too, and a task of a dated snapshot below the list (`live_section`: an old copy). Returns the new
+--- lines, the line the cursor goes to (the line that followed the selection, so the next selection starts there; the last task
+--- moved when nothing followed) and how many tasks moved; nil when there is no `# Current` heading. A blank line is put between
+--- Current and the next heading when the move left none, as `current_unspaced_end` says.
+function M.send_to_current(lines, first, last)
+  if not M.current_bottom(lines) then
+    return nil
+  end
+  -- each line travels with its number, so the cursor can be found again after the moves
+  local open, finished, rest = {}, {}, {}
+  for i, line in ipairs(lines) do
+    local entry = { text = line, at = i }
+    local section = i >= first and i <= last and line:match("^%- %[.%]") and M.live_section(lines, i)
+    if not section or (section == "Current" and line:match("^%- %[[xfmw]%]")) then
+      table.insert(rest, entry)
+    else
+      entry.moved = true
+      table.insert(line:match("^%- %[[xfmw]%]") and finished or open, entry)
+    end
+  end
+  local function texts()
+    return vim.tbl_map(function(entry)
+      return entry.text
+    end, rest)
+  end
+  local function place(entries, below_finished_too)
+    local dest = M.current_bottom(texts(), below_finished_too)
+    for k, entry in ipairs(entries) do
+      table.insert(rest, dest + k, entry)
+    end
+  end
+  place(open, false)
+  place(finished, true)
+  local unspaced = M.current_unspaced_end(texts())
+  if unspaced then
+    table.insert(rest, unspaced + 1, { text = "" })
+  end
+  local cursor
+  for k, entry in ipairs(rest) do
+    if entry.at and entry.at > last then
+      cursor = k
+      break
+    elseif entry.moved then
+      cursor = k -- nothing followed: the last task moved
+    end
+  end
+  return texts(), cursor or #rest, #open + #finished
+end
+
 --- A response form of ADR-013/040 (`lines`, default: the buffer's): the buffer `tn ask` opened (filetype
 --- `markdown.todonauta_ask`), or any file with a question heading `## <n>. <question> (one|any)` (the parser's
 --- QUESTION_HEADING and KIND_SUFFIX in todonauta/ask/form.py), so a form opened by hand counts too. No task list has such a
@@ -174,23 +228,33 @@ local function ready_to_mark()
   return not refuse_in_form() and sync_before_mark()
 end
 
---- Mark the line under the cursor `status` and save the file, with no check before (`ready_to_mark`). A line that is no task
---- becomes one.
-local function write_mark(status)
+--- Mark the line under the cursor `status`, in the buffer only. A line that is no task becomes one.
+local function mark_line(status)
   local view = vim.fn.winsaveview()
   vim.cmd(("silent! keepjumps keeppatterns s/^\\(- \\[.\\]\\)\\? */- [%s] /e"):format(status))
   vim.fn.winrestview(view)
   vim.cmd("silent! noh")
+end
+
+--- Save the file and split the undo there. `what` is what the buffer holds that a failed save leaves unsaved ("marked").
+local function save_marked(what)
   -- pcall, not `silent!` alone: a guard on writes may abort one with a `throw`, which `silent!` does not swallow. The task
   -- is marked, not saved.
   local saved, err = pcall(vim.cmd, "silent! write")
   if not saved then
     local why = tostring(err):gsub("^.-Autocommands for [^:]*: ", "")
-    vim.notify("marked, not saved: " .. why, vim.log.levels.WARN)
+    vim.notify(what .. ", not saved: " .. why, vim.log.levels.WARN)
   end
   -- The mark is on disk, so `u` after a key that goes on to move the task must undo the move and not the mark (a buffer
   -- that differs from its file with no sign of it). A write splits the undo only with 'undofile' on; this does it always.
   vim.cmd("let &undolevels = &undolevels")
+end
+
+--- Mark the line under the cursor `status` and save the file, with no check before (`ready_to_mark`). A line that is no task
+--- becomes one.
+local function write_mark(status)
+  mark_line(status)
+  save_marked("marked")
   return true
 end
 
@@ -278,22 +342,24 @@ local function child_of(rest)
 end
 
 --- A new task next to the one under the cursor, `above` it or below. With `shape` it is a copy of that task cut down to what
---- `shape(text)` returns (the label path of a sibling, a parent, a child), else an empty one. Marked new through the
---- same write as `M.mark` and saved, then the cursor goes to the end of the line. False, after saying why, when nothing was
---- made (a response form: nothing is added to the answer; the list changed elsewhere): checked before the line is added, so
---- no stray line is left behind.
+--- `shape(text)` returns (the label path of a sibling, a parent, a child), else an empty one. Marked new, as `M.mark` marks
+--- it, and cut down to its labels before the file is saved, so the disk never holds a whole copy of the task; then the cursor
+--- goes to the end of the line. One undo step takes the new line away. False, after saying why, when nothing was made (a
+--- response form: nothing is added to the answer; the list changed elsewhere): checked before the line is added, so no stray
+--- line is left behind.
 local function new_task(above, shape)
   if not ready_to_mark() then
     return false
   end
   vim.cmd(shape and (above and "copy -1" or "copy .") or (above and "put! _" or "put _"))
-  write_mark(" ")
+  mark_line(" ")
   if shape then
     local box, rest = vim.api.nvim_get_current_line():match("^(%- %[.%] )(.*)$")
     if box then
       vim.api.nvim_set_current_line(box .. shape(rest))
     end
   end
+  save_marked("new task")
   vim.cmd("normal! $")
   return true
 end
@@ -470,6 +536,42 @@ function actions.current_bottom()
   set_repeat("current-bottom")
 end
 
+-- Visual `<prefix>d`: the tasks of the selected lines go to the bottom of Current, in their order (`M.send_to_current`), as one
+-- change (one `u`), the cursor on the line that followed. Like the Normal key it saves nothing. It sets no repeat: `.` after a
+-- selection would act on another one (Visual `,mtA`, ADR-032, does not either), and vim-repeat replays only at the tick it saw.
+function actions.current_bottom_selection()
+  local a, b = vim.fn.line("v"), vim.fn.line(".")
+  -- out of Visual mode first, so the notes below are not drawn over the selection
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+  if refuse_in_form() then
+    return
+  end
+  local old = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  local new, cursor, count = M.send_to_current(old, math.min(a, b), math.max(a, b))
+  if not new then
+    vim.notify("no `# Current` heading in this file", vim.log.levels.WARN)
+    return
+  end
+  if count == 0 then
+    vim.notify("no task of the list in the selection", vim.log.levels.INFO)
+    return
+  end
+  if vim.deep_equal(new, old) then
+    return -- they are the last open tasks of Current already, in that order
+  end
+  -- only the lines between the first and the last that changed are replaced, so folds and marks elsewhere stay
+  local head = 0
+  while head < #old and head < #new and old[head + 1] == new[head + 1] do
+    head = head + 1
+  end
+  local tail = 0
+  while tail < #old - head and tail < #new - head and old[#old - tail] == new[#new - tail] do
+    tail = tail + 1
+  end
+  vim.api.nvim_buf_set_lines(0, head, #old - tail, false, vim.list_slice(new, head + 1, #new - tail))
+  vim.api.nvim_win_set_cursor(0, { cursor, 0 })
+end
+
 function actions.top()
   execute_in_place("move '{")
   set_repeat("top")
@@ -550,7 +652,7 @@ local KEYS = {
   { "wontdo", "w", actions.wontdo, "mark task won't do" },
   { "blocked", "b", actions.blocked, "mark task blocked" },
   { "done-and-sibling", "X", actions.done_and_sibling, "mark task done, and create sibling" },
-  { "current-bottom", "d", actions.current_bottom, "task to the end of the open tasks of Current" },
+  { "current-bottom", "d", actions.current_bottom, "task to the end of the open tasks of Current", visual = actions.current_bottom_selection },
   { "top", "k", actions.top, "task top" },
   { "bottom", "j", actions.bottom, "task bottom" },
   { "backlog", "l", actions.backlog, "task to backlog" },
@@ -569,6 +671,9 @@ local KEYS = {
 local function define_plugs()
   for _, key in ipairs(KEYS) do
     vim.keymap.set("n", "<Plug>(todonauta-" .. key[1] .. ")", key[3], { silent = true, desc = key[4] })
+    if key.visual then
+      vim.keymap.set("x", "<Plug>(todonauta-" .. key[1] .. ")", key.visual, { silent = true, desc = key[4] .. " (selected tasks)" })
+    end
   end
   vim.keymap.set("n", "<Plug>(todonauta-toggle)", actions.toggle, { silent = true, desc = "toggle task done" })
 end
@@ -577,16 +682,20 @@ end
 local mapped = {}
 
 local function attach(buf)
-  for _, lhs in ipairs(mapped[buf] or {}) do
-    pcall(vim.keymap.del, "n", lhs, { buffer = buf })
+  for _, one in ipairs(mapped[buf] or {}) do
+    pcall(vim.keymap.del, one[1], one[2], { buffer = buf })
   end
   mapped[buf] = {}
-  local function map(lhs, plug, desc)
-    vim.keymap.set("n", lhs, "<Plug>(todonauta-" .. plug .. ")", { buffer = buf, remap = true, silent = true, desc = desc })
-    table.insert(mapped[buf], lhs)
+  local function map(lhs, plug, desc, mode)
+    mode = mode or "n"
+    vim.keymap.set(mode, lhs, "<Plug>(todonauta-" .. plug .. ")", { buffer = buf, remap = true, silent = true, desc = desc })
+    table.insert(mapped[buf], { mode, lhs })
   end
   for _, key in ipairs(KEYS) do
     map(M.config.prefix .. key[2], key[1], key[4])
+    if key.visual then
+      map(M.config.prefix .. key[2], key[1], key[4] .. " (selected tasks)", "x")
+    end
   end
   if M.config.toggle then
     map(M.config.toggle, "toggle", "toggle task done: the done key, or the new key on a [x] task")

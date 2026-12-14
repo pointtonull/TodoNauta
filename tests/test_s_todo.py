@@ -514,6 +514,74 @@ def test_home_is_never_a_project(pt):
     assert pt.find_todo(pt.proj) is None
 
 
+# ---- a linked git worktree has its own copy of the tracked TODO.md: the list is the main checkout's (ADR-034)
+
+
+def git(cwd, *argv, **env):
+    """Run git in `cwd` with no user config (a global hook path or signing key must not reach the test)."""
+    plain = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    subprocess.run(["git", *argv], cwd=cwd, env={**os.environ, **plain, **env}, check=True, capture_output=True)
+
+
+@pytest.fixture()
+def repo(pt):
+    """`home/repo` with a tracked TODO.md (also at `sub/TODO.md`) and a linked worktree `home/wt` of it."""
+    main, wt = pt.HOME / "repo", pt.HOME / "wt"
+    (main / "sub").mkdir(parents=True)
+    git(main, "init", "-q")
+    for folder in (main, main / "sub"):
+        (folder / "TODO.md").write_text("# Current\n\n- [ ] alpha\n- [ ] beta\n", encoding="utf-8")
+    git(main, "add", "-A")
+    git(main, "commit", "-q", "-m", "list")
+    git(main, "worktree", "add", "-q", str(wt), "-b", "side")
+    return main, wt
+
+
+def test_find_todo_from_a_linked_worktree_is_the_main_checkouts_list_at_the_same_place(pt, repo):
+    main, wt = repo
+    assert pt.find_todo(wt) == (main / "TODO.md").resolve()
+    assert pt.find_todo(wt / "sub") == (main / "sub" / "TODO.md").resolve()  # a list below the top, a monorepo's
+    assert pt.find_todo(main) == (main / "TODO.md").resolve()  # the main checkout is its own list
+
+
+def test_start_and_done_from_a_worktree_change_the_main_list_and_leave_the_copy_alone(pt, monkeypatch, capsys, repo):
+    main, wt = repo
+    assert run(pt, monkeypatch, capsys, "start", "alpha", cwd=wt)[0] == 0
+    assert "- [-] alpha" in (main / "TODO.md").read_text()
+    assert (wt / "TODO.md").read_text() == "# Current\n\n- [ ] alpha\n- [ ] beta\n"
+    assert run(pt, monkeypatch, capsys, "add", "gamma: found on the way", cwd=wt / "sub")[0] == 0
+    assert "gamma: found on the way" in (main / "sub" / "TODO.md").read_text()
+    assert not list(wt.rglob("*.tmp")) and (wt / "TODO.md").read_text() == "# Current\n\n- [ ] alpha\n- [ ] beta\n"
+
+
+def test_a_worktree_whose_main_checkout_has_no_such_list_keeps_its_own(pt, repo):
+    main, wt = repo
+    (wt / "sub" / "deeper").mkdir()
+    (wt / "sub" / "deeper" / "TODO.md").write_text("# Current\n\n- [ ] only here\n")  # not in the main checkout
+    assert pt.find_todo(wt / "sub" / "deeper") == (wt / "sub" / "deeper" / "TODO.md").resolve()
+
+
+def test_a_worktree_whose_git_file_names_a_relative_gitdir_is_found_too(pt, repo):
+    main, wt = repo
+    gitdir = next((main / ".git" / "worktrees").iterdir())
+    (wt / ".git").write_text(f"gitdir: {os.path.relpath(gitdir, wt)}\n")  # `worktree.useRelativePaths`
+    assert pt.find_todo(wt) == (main / "TODO.md").resolve()
+
+
+def test_a_submodule_or_a_broken_git_file_is_no_worktree(pt):
+    sub = pt.HOME / "sm"
+    sub.mkdir()
+    (sub / "TODO.md").write_text("# Current\n\n- [ ] mine\n")
+    assert pt.find_todo(sub) == (sub / "TODO.md").resolve()  # no .git at all
+    (pt.HOME / "modules" / "sm").mkdir(parents=True)
+    (sub / ".git").write_text(f"gitdir: {pt.HOME / 'modules' / 'sm'}\n")  # a submodule: no `commondir` there
+    assert pt.find_todo(sub) == (sub / "TODO.md").resolve()
+    (sub / ".git").write_text("not a git file")
+    assert pt.find_todo(sub) == (sub / "TODO.md").resolve()
+    (sub / ".git").write_bytes(b"\xff\xfe")
+    assert pt.find_todo(sub) == (sub / "TODO.md").resolve()
+
+
 def test_user_prompt_injects_only_when_the_head_changed(pt):
     path = write_todo(pt)
     pt.handle_hook(event("SessionStart", cwd=str(pt.proj), source="startup"))
@@ -1243,6 +1311,41 @@ def test_cli_sort_refuses_while_another_sort_of_the_list_holds_its_lock(pt, monk
     code, out, _ = run(pt, monkeypatch, capsys, "sort")  # the first one is done: the lock is free
     # one rank per section with two or more open tasks (Current's own N, since ADR-075's amendment, and the Backlog's)
     assert code == 0 and ranked == [1, 1] and "imported 1 task(s)" in out and "from elsewhere" in path.read_text()
+
+
+def test_cli_sort_check_refuses_while_another_sort_holds_the_lock_and_touches_nothing(pt, monkeypatch, capsys):
+    path = write_todo(pt, SORTABLE)
+    inbox_file(pt, "waiting.md", "- [ ] from elsewhere\n")
+    monkeypatch.setattr(pt, "human_sort", lambda limit, top: pytest.fail("--check ranks nothing"))
+    with pt.sort_lock(path):  # a sort from a shell, waiting for the user
+        lock = next((pt.STATE_DIR / pt.SORT_LOCKS).iterdir())
+        lock.write_text("4242\n")
+        code, out, err = run(pt, monkeypatch, capsys, "sort", "--check")
+        assert lock.read_text() == "4242\n"  # the probe names the holder, it does not take its place in the file
+    assert code == 1 and f"another sort of {path} is running (pid 4242); nothing was written" in err and "no sort" not in out
+    assert path.read_text() == SORTABLE and (pt.proj / "todo.d" / "waiting.md").exists()  # the inbox stays, nothing is formatted
+
+
+def test_cli_sort_check_is_quiet_about_a_free_list_needs_no_sorter_and_leaves_the_lock_free(pt, monkeypatch, capsys):
+    path = write_todo(pt, SORTABLE)
+    monkeypatch.setattr(pt, "SORT_HUMAN", None)  # `sort` itself would refuse: no sorter is set
+    assert run(pt, monkeypatch, capsys, "sort")[0] == 1
+    code, out, err = run(pt, monkeypatch, capsys, "sort", "--check")
+    assert code == 0 and out.strip() == f"no sort of {path} is running" and err == ""
+    lock = next((pt.STATE_DIR / pt.SORT_LOCKS).iterdir())
+    lock.write_text("4242\n")
+    assert run(pt, monkeypatch, capsys, "sort", "--check")[0] == 0
+    assert lock.read_text() == "4242\n" and path.read_text() == SORTABLE  # a probe of a free lock writes no pid either
+    with pt.sort_lock(path):  # and it let go: a real sort can take it
+        pass
+
+
+def test_cli_sort_check_says_when_the_lock_cannot_be_taken(pt, monkeypatch, capsys):
+    write_todo(pt, SORTABLE)
+    pt.STATE_DIR.mkdir(parents=True)
+    (pt.STATE_DIR / pt.SORT_LOCKS).write_text("a file where the folder should be")
+    code, _, err = run(pt, monkeypatch, capsys, "sort", "--check")
+    assert code == 1 and "cannot take the sort lock" in err  # a guard that turns itself off would hide the overlap (ADR-074)
 
 
 def test_cli_sort_refusal_names_no_pid_when_the_lock_file_holds_none(pt, monkeypatch, capsys):
@@ -2622,6 +2725,17 @@ def test_delegate_task_already_open_in_the_project_is_only_removed_here(pt, monk
     assert code == 0 and out.strip() == "delegated 2 task(s) to other projects: Music 2"
     assert path.read_text() == "# Current\n"
     assert list(inbox_of(root, "Music").values()) == ["# Current\n\n- [ ] old one\n"]  # a finished one does not count as open
+
+
+def test_delegate_task_blocked_in_the_project_is_only_removed_here(pt, monkeypatch, capsys):
+    """A [b] copy there is work still to do, as for t.delegate: no second copy is queued (a pin: this verb already counted it)."""
+    root = delegation_home(pt, monkeypatch)
+    (root / "Music" / "TODO.md").write_text("# Current\n\n- [b] pay the tax\n", encoding="utf-8")
+    path = write_todo(pt, "# Current\n\n- [ ] Music: pay the tax\n")
+    code, out, _ = run(pt, monkeypatch, capsys, "delegate")
+    assert code == 0 and out.strip() == "delegated 1 task(s) to other projects: Music 1"
+    assert path.read_text() == "# Current\n"
+    assert inbox_of(root, "Music") == {}
 
 
 def test_delegate_twice_adds_no_second_copy(pt, monkeypatch, capsys):
@@ -6056,6 +6170,37 @@ def test_sweep_is_one_of_the_verbs(pt, capsys):
     with pytest.raises(SystemExit):
         pt.main(["--help"])
     assert "sweep" in capsys.readouterr().out
+
+
+def test_two_sweeps_writing_the_sightings_at_once_do_not_share_a_temp_file(pt, monkeypatch):
+    """Every SessionStart sweeps, so two run at once: with one shared `orphans.tmp` the second rename found no file."""
+    real_replace, seen = pt.Path.replace, []
+
+    def replace(self, target):
+        seen.append(self.name)
+        if len(seen) == 1:  # another sweep, a process of its own, writes between this one's write and its rename
+            with monkeypatch.context() as other:
+                other.setattr(pt.os, "getpid", lambda: 4242)
+                pt.write_sightings({"b": 2})
+        return real_replace(self, target)
+
+    monkeypatch.setattr(pt.Path, "replace", replace)
+    pt.write_sightings({"a": 1})
+    assert seen == [f"orphans.json.{os.getpid()}.tmp", "orphans.json.4242.tmp"]  # one name per process
+    assert pt.read_sightings() == {"a": 1}  # the last rename wins, as before
+    assert not list(pt.STATE_DIR.glob("*.tmp"))
+
+
+def test_a_failed_sightings_write_leaves_no_temp_file_and_the_old_clock(pt, monkeypatch):
+    pt.write_sightings({"a": 1})
+
+    def boom(self, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pt.Path, "replace", boom)
+    with pytest.raises(OSError):
+        pt.write_sightings({"a": 1, "b": 2})
+    assert pt.read_sightings() == {"a": 1} and not list(pt.STATE_DIR.glob("*.tmp"))
 
 
 # -- SessionStart sweeps its list for the [-] tasks whose owner session is gone (a killed terminal sends no SessionEnd)

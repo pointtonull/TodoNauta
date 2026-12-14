@@ -260,14 +260,21 @@ def register(monkeypatch, *answers, clock=lambda: 100.0):
     return captured, logged
 
 
-def test_it_registers_one_component_called_again_every_half_second_and_a_click_handler_iterm2_finds_by_the_ids_name(
-        monkeypatch):
+def test_it_registers_one_component_called_again_every_half_second_and_no_click_handler(monkeypatch):
+    """iTerm2 3.7.10beta3 dies on a popover request for a view with no window (ADR-061, 2026-12-13): the click stays off."""
     captured, _ = register(monkeypatch, (1, 2, 0))
-    bar, click_rpc = captured.requests
+    [bar] = captured.requests
     attributes = bar.status_bar_component_attributes
     assert (bar.name, [a.name for a in bar.arguments], list(bar.defaults)) == (load_bar.FUNCTION, ["knobs"], [])
     assert (attributes.unique_identifier, attributes.short_description) == ("todonauta.load", "Claude load")
     assert attributes.update_cadence == load_bar.CADENCE == 0.5
+
+
+def test_it_registers_the_click_handler_iterm2_finds_by_the_ids_name_when_the_click_is_on(monkeypatch):
+    monkeypatch.setattr(load_bar, "CLICK_POPOVER", True)
+    captured, _ = register(monkeypatch, (1, 2, 0))
+    bar, click_rpc = captured.requests
+    assert bar.name == load_bar.FUNCTION
     assert click_rpc.name == "__todonauta_load__on_click"
     assert [a.name for a in click_rpc.arguments] == ["session_id"]
 
@@ -275,6 +282,7 @@ def test_it_registers_one_component_called_again_every_half_second_and_a_click_h
 def test_a_click_changes_nothing_in_the_saved_layout_entry(monkeypatch):
     """The click RPC is found by the id's name, so the registration an item saves in a profile's layout (the frozen copy
     in `iterm_tab_count`) keeps the shape of before the popover: plain text, the exemplar, 0.5 s, `knobs` alone."""
+    monkeypatch.setattr(load_bar, "CLICK_POPOVER", True)
     register(monkeypatch, (1, 2, 0))
     saved = base64.b64decode(load_bar.layout_entry()["configuration"]["registration request v2"])
     from iterm2 import api_pb2
@@ -404,30 +412,115 @@ def test_live_sessions_are_the_files_whose_claude_runs(tmp_path):
     assert {pid: session.status for pid, session in live.items()} == {1: "busy"}
 
 
-def click(monkeypatch, live, session_id="pane-1"):
-    """Register the component and have iTerm2 call its click RPC; return what the popover was asked to show and the log."""
+class FakeTab:
+    def __init__(self, tab_id):
+        self.tab_id = tab_id
+
+
+class FakeSession:
+    def __init__(self, tab):
+        self.tab = tab
+
+
+class FakeWindow:
+    def __init__(self, window_id, tabs, current):
+        self.window_id, self.tabs, self.current_tab = window_id, tabs, current
+
+
+class FakeApp:
+    """The few iterm2 App lookups `selected_tab` makes: `places` is {session id: (session or None, window or None)}."""
+
+    def __init__(self, places):
+        self.places, self.asked = places, []
+
+    def get_session_by_id(self, session_id, include_buried=True):
+        self.asked.append((session_id, include_buried))
+        return self.places.get(session_id, (None, None))[0]
+
+    def get_window_for_tab(self, tab_id):
+        return next((window for _, window in self.places.values() if window and any(t.tab_id == tab_id for t in window.tabs)),
+                    None)
+
+
+def place(selected=True, session_id="pane-1"):
+    """An app with one window of two tabs, `session_id` in the first; that tab is the window's selected one or not."""
+    first, second = FakeTab("t1"), FakeTab("t2")
+    window = FakeWindow("w1", [first, second], first if selected else second)
+    return FakeApp({session_id: (FakeSession(first), window)})
+
+
+def test_a_session_in_the_selected_tab_of_its_window_is_safe_to_ask_a_popover_for():
+    app = place(selected=True)
+    assert load_bar.selected_tab(app, "pane-1") == (True, "its tab t1 is the selected one of window w1")
+    assert app.asked == [("pane-1", False)]  # a buried session is not looked for
+
+
+@pytest.mark.parametrize("session, window, why", [
+    (None, None, "no such session, or it is buried"),
+    (FakeSession(None), None, "the session is in no tab"),
+    (FakeSession(FakeTab("t1")), None, "its tab t1 is in no window"),
+    (FakeSession(FakeTab("t1")), FakeWindow("w1", [FakeTab("t1")], None), "its window w1 has no selected tab"),
+    (FakeSession(FakeTab("t1")), FakeWindow("w1", [FakeTab("t1"), FakeTab("t2")], FakeTab("t2")),
+     "its tab t1 is not the selected one of window w1 (t2)")])
+def test_any_doubt_about_where_the_session_is_is_a_no(session, window, why):
+    assert load_bar.selected_tab(FakeApp({"pane-1": (session, window)}), "pane-1") == (False, why)
+
+
+def click(monkeypatch, live, app=None, session_id="pane-1"):
+    """Register the component and have iTerm2 call its click RPC on `app` (a selected tab by default); return what the
+    popover was asked to show and the log."""
     import iterm2.statusbar
 
-    opened = []
+    monkeypatch.setattr(load_bar, "CLICK_POPOVER", True)  # the handler is off by default; these test it dormant
+    opened, logged, app = [], [], app or place()
 
     async def open_popover(connection, identifier, session, html, size):
         opened.append((identifier, session, html, (size.width, size.height)))
+        logged.append("(asked iTerm2)")  # the order against the click's own line
+
+    async def get_app(connection):
+        return app
 
     patch_rpc_call(monkeypatch, "async_open_status_bar_component_popover", open_popover, iterm2.statusbar)
-    captured, logged = Captured(monkeypatch), []
-    asyncio.run(load_bar.async_register(object(), logged.append, FakeMeter((1, 2, 0)), lambda: 100.0, live,
-                                        lambda: NOW))
+    captured = Captured(monkeypatch)
+    asyncio.run(load_bar.async_register(object(), logged.append, FakeMeter((1, 2, 0)), lambda: 100.0, live, lambda: NOW,
+                                        get_app))
     captured.call(1, "c1", session_id=session_id)
     return opened, logged
 
 
-def test_a_click_opens_the_popover_under_the_item_with_the_sessions_read_then(monkeypatch):
+def test_a_click_in_the_selected_tab_opens_the_popover_with_the_sessions_read_then_and_is_logged_first(monkeypatch):
     sessions = {1: held("busy", "/p/Proj", 125), 2: held("idle", "/p/Other", 3700, pid=2)}
     opened, logged = click(monkeypatch, lambda: sessions)
     [(identifier, session, page, size)] = opened
-    assert (identifier, session, logged) == ("todonauta.load", "pane-1", [])
+    assert (identifier, session) == ("todonauta.load", "pane-1")
     assert page == load_bar.popover_html(sessions, NOW)
     assert size == (load_bar.POPOVER_WIDTH, load_bar.popover_height(sessions))
+    # logged before the request goes out: iTerm2 can die in it, and the log would hold no sign of the click
+    assert logged == ["load: click on pane-1: popover asked for, its tab t1 is the selected one of window w1",
+                      "(asked iTerm2)"]
+
+
+def test_a_click_in_a_tab_that_is_not_selected_asks_for_no_popover_and_is_logged(monkeypatch):
+    opened, logged = click(monkeypatch, lambda: {1: held("busy", "/p/Proj", 5)}, place(selected=False))
+    assert opened == []
+    assert logged == ["load: click on pane-1: no popover, its tab t1 is not the selected one of window w1 (t2)"]
+
+
+def test_a_click_from_a_session_iterm2_does_not_list_asks_for_no_popover_and_is_logged(monkeypatch):
+    opened, logged = click(monkeypatch, dict, place(), session_id="pane-9")
+    assert opened == []
+    assert logged == ["load: click on pane-9: no popover, no such session, or it is buried"]
+
+
+def test_a_click_whose_app_lookup_fails_asks_for_no_popover_and_is_logged(monkeypatch):
+    class Broken:
+        def get_session_by_id(self, session_id, include_buried=True):
+            raise RuntimeError("the app is gone")
+
+    opened, logged = click(monkeypatch, dict, Broken())
+    assert opened == []
+    assert logged == ["load: the click on pane-1 failed: RuntimeError: the app is gone"]
 
 
 def test_a_failed_click_is_logged_and_opens_nothing(monkeypatch):

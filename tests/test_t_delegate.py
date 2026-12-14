@@ -303,6 +303,24 @@ def test_a_done_task_in_the_project_does_not_block_a_new_one(td):
     assert todo_of(td, "Aurelian").count("again") == 2
 
 
+def test_a_blocked_task_in_the_project_is_only_removed_here(td):
+    """A [b] copy is work still to do (like `similar_candidates` in s.todo): the task leaves this list and queues no second copy."""
+    (td.projects / "Aurelian" / "TODO.md").write_text("# Current\n\n- [b] stuck on a reply\n\n# Backlog\n\n- [-] under way\n")
+    out, moved, failed, _ = run(td, "# Current\n\n- [ ] Aurelian: stuck on a reply\n- [ ] Aurelian: under way\n")
+    assert moved == {"Aurelian": 2} and not failed
+    assert "Aurelian" not in out
+    assert waiting(td, "Aurelian") == {}
+    assert todo_of(td, "Aurelian") == "# Current\n\n- [b] stuck on a reply\n\n# Backlog\n\n- [-] under way\n"
+
+
+def test_a_moved_or_wont_do_task_in_the_project_does_not_block_a_new_one(td):
+    """[m] and [w] are finished like [x] and [f]: only [ ], [-] and [b] count as open there."""
+    (td.projects / "Aurelian" / "TODO.md").write_text("# Current\n\n- [m] handed on\n- [w] not wanted\n\n# Backlog\n")
+    run(td, "# Current\n\n- [ ] Aurelian: handed on\n- [ ] Aurelian: not wanted\n")
+    text = todo_of(td, "Aurelian")
+    assert text.count("- [ ] handed on") == 1 and text.count("- [ ] not wanted") == 1
+
+
 def test_the_added_order_follows_the_list(td):
     run(td, "# Backlog\n\n- [ ] Aurelian: one\n- [ ] Aurelian: two\n- [ ] Aurelian: three\n")
     assert todo_of(td, "Aurelian") == "# Current\n\n# Backlog\n\n- [ ] one\n- [ ] two\n- [ ] three\n"
